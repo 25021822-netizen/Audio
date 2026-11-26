@@ -15,6 +15,10 @@ export interface Track {
   coverUrl?: string;
   coverDataUrl?: string;
   objectUrl: string;
+  uploaderName?: string;
+  isOwner?: boolean;
+  isCachedOffline?: boolean;
+  isLocalOnly?: boolean;
   hasError?: boolean;
 }
 
@@ -29,6 +33,10 @@ export interface StoredTrackRecord {
   addedAt: number;
   order: number;
   coverDataUrl?: string;
+  uploaderName?: string;
+  isOwner?: boolean;
+  isLocalOnly?: boolean;
+  cachedAt?: number;
   fileBlob: Blob;
 }
 

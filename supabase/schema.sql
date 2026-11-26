@@ -1,5 +1,5 @@
 -- Chạy tệp SQL này trong Supabase SQL Editor của dự án bạn
--- để tạo toàn bộ bảng và bucket lưu trữ cho ứng dụng Sóng Nhạc.
+-- để tạo hoặc cập nhật toàn bộ bảng và bucket lưu trữ cho ứng dụng Sóng Nhạc.
 
 CREATE TABLE IF NOT EXISTS public.users (
   id TEXT PRIMARY KEY,
@@ -21,7 +21,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON public.sessions(expires_at
 
 CREATE TABLE IF NOT EXISTS public.tracks (
   id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES public.users(id) ON DELETE SET NULL,
+  uploader_name TEXT NOT NULL DEFAULT 'Thành viên',
   title TEXT NOT NULL,
   artist TEXT NOT NULL,
   album TEXT NOT NULL DEFAULT '',
@@ -35,7 +36,12 @@ CREATE TABLE IF NOT EXISTS public.tracks (
   created_at BIGINT NOT NULL
 );
 
+-- Nâng cấp an toàn nếu bảng tracks đã tồn tại từ phiên bản trước
+ALTER TABLE public.tracks ALTER COLUMN user_id DROP NOT NULL;
+ALTER TABLE public.tracks ADD COLUMN IF NOT EXISTS uploader_name TEXT NOT NULL DEFAULT 'Thành viên';
+
 CREATE INDEX IF NOT EXISTS idx_tracks_user_order ON public.tracks(user_id, play_order);
+CREATE INDEX IF NOT EXISTS idx_tracks_created_at ON public.tracks(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS public.albums (
   id TEXT PRIMARY KEY,

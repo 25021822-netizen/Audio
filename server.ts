@@ -1,19 +1,47 @@
 import 'dotenv/config';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createExpressApp } from './server/app.ts';
 
 async function startServer(): Promise<void> {
   const app = createExpressApp();
+  const httpServer = http.createServer(app);
 
   const isProduction = process.env.NODE_ENV === 'production';
   if (!isProduction) {
     const { createServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: !disableHmr,
+        ws: disableHmr ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
+
+    if (disableHmr) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result) {
+            next();
+            return;
+          }
+          const patched = result.code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR disabled */'
+          );
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.send(patched);
+        } catch {
+          next();
+        }
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -29,7 +57,7 @@ async function startServer(): Promise<void> {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Song Nhac server listening on http://0.0.0.0:${port}`);
   });
 }

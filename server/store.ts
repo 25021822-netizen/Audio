@@ -2,7 +2,12 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { hashPassword, hashSessionToken, verifyPassword } from './crypto.ts';
+import {
+  hashPassword,
+  hashSessionToken,
+  signUploadReceipt,
+  verifyPassword,
+} from './crypto.ts';
 
 export interface SafeUser {
   id: string;
@@ -13,7 +18,8 @@ export interface SafeUser {
 
 export interface StoredTrackInput {
   id: string;
-  userId: string;
+  userId: string | null;
+  uploaderName: string;
   title: string;
   artist: string;
   album: string;
@@ -33,6 +39,7 @@ export interface SignedUploadTarget {
   storagePath: string;
   signedUrl: string;
   token: string;
+  uploadReceipt: string;
 }
 
 export interface ClientTrackDto {
@@ -47,6 +54,8 @@ export interface ClientTrackDto {
   order: number;
   coverDataUrl?: string;
   objectUrl: string;
+  uploaderName?: string;
+  isOwner?: boolean;
 }
 
 export interface ClientAlbumDto {
@@ -84,21 +93,18 @@ export interface DatabaseStore {
   findUserBySessionToken(token: string): Promise<SafeUser | null>;
   deleteSessionByToken(token: string): Promise<void>;
 
-  listTracks(userId: string): Promise<ClientTrackDto[]>;
-  getNextTrackOrder(userId: string): Promise<number>;
+  listTracks(viewerUserId: string | null): Promise<ClientTrackDto[]>;
+  getNextTrackOrder(): Promise<number>;
   createSignedUploadTargets(
-    userId: string,
+    ownerKey: string,
     files: Array<{ ext: string }>
   ): Promise<SignedUploadTarget[] | null>;
-  insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]>;
+  insertTracks(items: StoredTrackInput[], viewerUserId: string | null): Promise<ClientTrackDto[]>;
   getTrackAudioInfo(
-    trackId: string,
-    userId: string
+    trackId: string
   ): Promise<{ fileName: string; mimeType: string; size: number } | null>;
   getSupabaseAudioSignedUrl(fileName: string): Promise<string | null>;
-  reorderTracks(userId: string, orderedIds: string[]): Promise<void>;
-  deleteTrack(trackId: string, userId: string): Promise<boolean>;
-  clearTracks(userId: string): Promise<void>;
+  deleteTrack(trackId: string, userId: string): Promise<'deleted' | 'not_found' | 'forbidden'>;
 
   listAlbums(userId: string): Promise<ClientAlbumDto[]>;
   createAlbum(input: {
@@ -108,23 +114,13 @@ export interface DatabaseStore {
     description: string;
     coverIndex: number;
     createdAt: number;
-    tracks: Array<{
-      trackId: string;
-      title: string;
-      artist: string;
-      duration: number;
-      format: string;
-    }>;
+    trackIds: string[];
   }): Promise<ClientAlbumDto | null>;
   deleteAlbum(albumId: string, userId: string): Promise<boolean>;
   addTrackToAlbum(input: {
     albumId: string;
     userId: string;
     trackId: string;
-    title: string;
-    artist: string;
-    duration: number;
-    format: string;
   }): Promise<{ status: 'ok'; album: ClientAlbumDto } | { status: 'not_found' | 'conflict' }>;
   removeTrackFromAlbum(
     albumId: string,
@@ -262,21 +258,18 @@ class SupabaseStore implements DatabaseStore {
     await this.client.from('sessions').delete().eq('token_hash', tokenHash);
   }
 
-  async listTracks(userId: string): Promise<ClientTrackDto[]> {
+  async listTracks(viewerUserId: string | null): Promise<ClientTrackDto[]> {
     const { data, error } = await this.client
       .from('tracks')
       .select(
-        'id, title, artist, album, duration, size, format, file_name, created_at, play_order, cover_data_url'
+        'id, user_id, uploader_name, title, artist, album, duration, size, format, file_name, created_at, play_order, cover_data_url'
       )
-      .eq('user_id', userId)
-      .order('play_order', { ascending: true })
-      .order('created_at', { ascending: true });
+      .order('created_at', { ascending: false });
 
     if (error) throw new Error(error.message);
     const rows = data ?? [];
     if (rows.length === 0) return [];
 
-    // Sign playback URLs in batch so audio streams directly from Supabase CDN (supports Range & >4.5MB files on Vercel)
     const paths = rows
       .map((r) => r.file_name as string)
       .filter((p): p is string => Boolean(p));
@@ -293,7 +286,7 @@ class SupabaseStore implements DatabaseStore {
       }
     }
 
-    return rows.map((row) => ({
+    return rows.map((row, idx) => ({
       id: row.id as string,
       title: row.title as string,
       artist: row.artist as string,
@@ -302,19 +295,20 @@ class SupabaseStore implements DatabaseStore {
       size: Number(row.size) || 0,
       format: row.format as string,
       addedAt: Number(row.created_at),
-      order: Number(row.play_order),
+      order: idx,
       coverDataUrl: (row.cover_data_url as string | null) ?? undefined,
       objectUrl:
         signedMap.get(row.file_name as string) ||
         `/api/tracks/${encodeURIComponent(row.id as string)}/audio`,
+      uploaderName: (row.uploader_name as string) || 'Thành viên',
+      isOwner: Boolean(viewerUserId && row.user_id === viewerUserId),
     }));
   }
 
-  async getNextTrackOrder(userId: string): Promise<number> {
+  async getNextTrackOrder(): Promise<number> {
     const { data } = await this.client
       .from('tracks')
       .select('play_order')
-      .eq('user_id', userId)
       .order('play_order', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -323,7 +317,7 @@ class SupabaseStore implements DatabaseStore {
   }
 
   async createSignedUploadTargets(
-    userId: string,
+    ownerKey: string,
     files: Array<{ ext: string }>
   ): Promise<SignedUploadTarget[]> {
     await this.ensureBucket();
@@ -331,7 +325,7 @@ class SupabaseStore implements DatabaseStore {
 
     for (const file of files) {
       const id = crypto.randomUUID();
-      const storagePath = `${userId}/${id}${file.ext}`;
+      const storagePath = `${ownerKey}/${id}${file.ext}`;
       const { data, error } = await this.client.storage
         .from(SUPABASE_BUCKET)
         .createSignedUploadUrl(storagePath);
@@ -345,13 +339,17 @@ class SupabaseStore implements DatabaseStore {
         storagePath,
         signedUrl: data.signedUrl,
         token: data.token,
+        uploadReceipt: signUploadReceipt(id, storagePath, ownerKey),
       });
     }
 
     return targets;
   }
 
-  async insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]> {
+  async insertTracks(
+    items: StoredTrackInput[],
+    viewerUserId: string | null
+  ): Promise<ClientTrackDto[]> {
     await this.ensureBucket();
     const uploadedStorageKeys: string[] = [];
 
@@ -359,10 +357,10 @@ class SupabaseStore implements DatabaseStore {
       const dbRows = [];
       for (const item of items) {
         let storagePath = item.fileName;
+        const folderPrefix = item.userId ?? 'guest';
 
-        // If tempFilePath is provided (proxy upload mode), upload buffer to Storage here
         if (item.tempFilePath) {
-          storagePath = `${item.userId}/${path.basename(item.fileName)}`;
+          storagePath = `${folderPrefix}/${path.basename(item.fileName)}`;
           const fileBuffer = fs.readFileSync(item.tempFilePath);
           const { error: uploadErr } = await this.client.storage
             .from(SUPABASE_BUCKET)
@@ -377,6 +375,7 @@ class SupabaseStore implements DatabaseStore {
         dbRows.push({
           id: item.id,
           user_id: item.userId,
+          uploader_name: item.uploaderName,
           title: item.title,
           artist: item.artist,
           album: item.album,
@@ -419,6 +418,8 @@ class SupabaseStore implements DatabaseStore {
         objectUrl:
           signedMap.get(row.file_name) ||
           `/api/tracks/${encodeURIComponent(row.id)}/audio`,
+        uploaderName: row.uploader_name,
+        isOwner: Boolean(viewerUserId && row.user_id === viewerUserId),
       }));
     } catch (err) {
       if (uploadedStorageKeys.length > 0) {
@@ -439,14 +440,12 @@ class SupabaseStore implements DatabaseStore {
   }
 
   async getTrackAudioInfo(
-    trackId: string,
-    userId: string
+    trackId: string
   ): Promise<{ fileName: string; mimeType: string; size: number } | null> {
     const { data } = await this.client
       .from('tracks')
       .select('file_name, mime_type, size')
       .eq('id', trackId)
-      .eq('user_id', userId)
       .maybeSingle();
 
     if (!data) return null;
@@ -466,56 +465,26 @@ class SupabaseStore implements DatabaseStore {
     return data.signedUrl;
   }
 
-  async reorderTracks(userId: string, orderedIds: string[]): Promise<void> {
-    await Promise.all(
-      orderedIds.map((id, idx) =>
-        this.client
-          .from('tracks')
-          .update({ play_order: idx })
-          .eq('id', id)
-          .eq('user_id', userId)
-      )
-    );
-  }
-
-  async deleteTrack(trackId: string, userId: string): Promise<boolean> {
+  async deleteTrack(
+    trackId: string,
+    userId: string
+  ): Promise<'deleted' | 'not_found' | 'forbidden'> {
     const { data: row } = await this.client
       .from('tracks')
-      .select('file_name')
+      .select('user_id, file_name')
       .eq('id', trackId)
-      .eq('user_id', userId)
       .maybeSingle();
 
-    if (!row) return false;
+    if (!row) return 'not_found';
+    if (row.user_id !== userId) return 'forbidden';
 
-    await this.client
-      .from('album_tracks')
-      .delete()
-      .eq('track_id', trackId)
-      .eq('user_id', userId);
+    await this.client.from('album_tracks').delete().eq('track_id', trackId);
     await this.client.from('tracks').delete().eq('id', trackId).eq('user_id', userId);
 
     if (typeof row.file_name === 'string') {
       await this.client.storage.from(SUPABASE_BUCKET).remove([row.file_name]);
     }
-    return true;
-  }
-
-  async clearTracks(userId: string): Promise<void> {
-    const { data: rows } = await this.client
-      .from('tracks')
-      .select('file_name')
-      .eq('user_id', userId);
-
-    await this.client.from('album_tracks').delete().eq('user_id', userId);
-    await this.client.from('tracks').delete().eq('user_id', userId);
-
-    const keys = (rows ?? [])
-      .map((r) => r.file_name)
-      .filter((name): name is string => typeof name === 'string');
-    if (keys.length > 0) {
-      await this.client.storage.from(SUPABASE_BUCKET).remove(keys);
-    }
+    return 'deleted';
   }
 
   async listAlbums(userId: string): Promise<ClientAlbumDto[]> {
@@ -570,13 +539,7 @@ class SupabaseStore implements DatabaseStore {
     description: string;
     coverIndex: number;
     createdAt: number;
-    tracks: Array<{
-      trackId: string;
-      title: string;
-      artist: string;
-      duration: number;
-      format: string;
-    }>;
+    trackIds: string[];
   }): Promise<ClientAlbumDto | null> {
     const { error: albumErr } = await this.client.from('albums').insert({
       id: input.id,
@@ -588,22 +551,41 @@ class SupabaseStore implements DatabaseStore {
     });
     if (albumErr) throw new Error(albumErr.message);
 
-    if (input.tracks.length > 0) {
-      const rows = input.tracks.map((t, idx) => ({
-        id: crypto.randomUUID(),
-        album_id: input.id,
-        user_id: input.userId,
-        track_id: t.trackId,
-        title: t.title,
-        artist: t.artist,
-        duration: t.duration,
-        format: t.format,
-        position: idx,
-        added_at: input.createdAt + idx,
-      }));
-      await this.client
-        .from('album_tracks')
-        .upsert(rows, { onConflict: 'album_id,track_id', ignoreDuplicates: true });
+    if (input.trackIds.length > 0) {
+      const uniqueIds = Array.from(new Set(input.trackIds)).slice(0, 200);
+      const { data: sharedTracks } = await this.client
+        .from('tracks')
+        .select('id, title, artist, duration, format')
+        .in('id', uniqueIds);
+
+      const trackMap = new Map(
+        (sharedTracks ?? []).map((t) => [t.id as string, t])
+      );
+
+      const rows = uniqueIds
+        .map((tid, idx) => {
+          const t = trackMap.get(tid);
+          if (!t) return null;
+          return {
+            id: crypto.randomUUID(),
+            album_id: input.id,
+            user_id: input.userId,
+            track_id: tid,
+            title: t.title as string,
+            artist: t.artist as string,
+            duration: Number(t.duration) || 0,
+            format: (t.format as string) || 'AUDIO',
+            position: idx,
+            added_at: input.createdAt + idx,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      if (rows.length > 0) {
+        await this.client
+          .from('album_tracks')
+          .upsert(rows, { onConflict: 'album_id,track_id', ignoreDuplicates: true });
+      }
     }
 
     const albums = await this.listAlbums(input.userId);
@@ -625,10 +607,6 @@ class SupabaseStore implements DatabaseStore {
     albumId: string;
     userId: string;
     trackId: string;
-    title: string;
-    artist: string;
-    duration: number;
-    format: string;
   }): Promise<{ status: 'ok'; album: ClientAlbumDto } | { status: 'not_found' | 'conflict' }> {
     const { data: album } = await this.client
       .from('albums')
@@ -638,6 +616,14 @@ class SupabaseStore implements DatabaseStore {
       .maybeSingle();
 
     if (!album) return { status: 'not_found' };
+
+    const { data: sharedTrack } = await this.client
+      .from('tracks')
+      .select('id, title, artist, duration, format')
+      .eq('id', input.trackId)
+      .maybeSingle();
+
+    if (!sharedTrack) return { status: 'not_found' };
 
     const { data: existing } = await this.client
       .from('album_tracks')
@@ -663,10 +649,10 @@ class SupabaseStore implements DatabaseStore {
       album_id: input.albumId,
       user_id: input.userId,
       track_id: input.trackId,
-      title: input.title,
-      artist: input.artist,
-      duration: input.duration,
-      format: input.format,
+      title: sharedTrack.title as string,
+      artist: sharedTrack.artist as string,
+      duration: Number(sharedTrack.duration) || 0,
+      format: (sharedTrack.format as string) || 'AUDIO',
       position: nextPos,
       added_at: Date.now(),
     });

@@ -13,7 +13,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|sw\\.js|manifest\\.webmanifest|workbox-.*|.*\\..*).*)",
       "destination": "/index.html"
     }
   ]

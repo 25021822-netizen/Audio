@@ -1,5 +1,15 @@
 import crypto from 'node:crypto';
 
+const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getUploadSigningSecret(): string {
+  return (
+    process.env.UPLOAD_SIGNING_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    EPHEMERAL_SIGNING_SECRET
+  );
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -20,4 +30,25 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function signUploadReceipt(id: string, storagePath: string, ownerKey: string): string {
+  return crypto
+    .createHmac('sha256', getUploadSigningSecret())
+    .update(`${id}:${storagePath}:${ownerKey}`)
+    .digest('hex');
+}
+
+export function verifyUploadReceipt(
+  id: string,
+  storagePath: string,
+  ownerKey: string,
+  receipt: string
+): boolean {
+  if (!receipt || !/^[0-9a-f]{64}$/i.test(receipt)) return false;
+  const expectedHex = signUploadReceipt(id, storagePath, ownerKey);
+  const expected = Buffer.from(expectedHex, 'hex');
+  const actual = Buffer.from(receipt, 'hex');
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
 }

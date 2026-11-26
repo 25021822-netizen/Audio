@@ -1,11 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AlertCircle, Check, X } from 'lucide-react';
+import { AlertCircle, Check, Search, X } from 'lucide-react';
 import { DEFAULT_COVERS, Track } from '../types/music';
-import { formatTime } from '../utils/audioMetadata';
+import { formatTime, matchesTrackSearch, normalizeSearchText } from '../utils/audioMetadata';
 
 interface CreateAlbumModalProps {
   isOpen: boolean;
   libraryTracks: Track[];
+  initialSelectedTrackIds?: string[];
   onClose: () => void;
   onCreateAlbum: (payload: {
     title: string;
@@ -23,6 +24,7 @@ const COVER_OPTIONS = [
 export function CreateAlbumModal({
   isOpen,
   libraryTracks,
+  initialSelectedTrackIds,
   onClose,
   onCreateAlbum,
 }: CreateAlbumModalProps) {
@@ -30,6 +32,7 @@ export function CreateAlbumModal({
   const [description, setDescription] = useState('');
   const [coverIndex, setCoverIndex] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [trackSearch, setTrackSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -38,10 +41,11 @@ export function CreateAlbumModal({
       setTitle('');
       setDescription('');
       setCoverIndex(0);
-      setSelectedIds([]);
+      setSelectedIds(initialSelectedTrackIds ? [...initialSelectedTrackIds] : []);
+      setTrackSearch('');
       setError(null);
     }
-  }, [isOpen]);
+  }, [isOpen, initialSelectedTrackIds]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -188,7 +192,7 @@ export function CreateAlbumModal({
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-[#D1D5DB]">
-                  Chọn bài hát đưa vào album ({selectedIds.length}/{libraryTracks.length})
+                  Chọn bài hát từ kho nhạc chung ({selectedIds.length}/{libraryTracks.length})
                 </span>
                 <button
                   type="button"
@@ -205,35 +209,51 @@ export function CreateAlbumModal({
                 </button>
               </div>
 
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={trackSearch}
+                  onChange={(e) => setTrackSearch(e.target.value)}
+                  placeholder="Tìm bài hát trong kho nhạc chung..."
+                  aria-label="Tìm bài hát để thêm vào album mới"
+                  className="w-full bg-[#111317] text-xs text-[#F4F4F5] placeholder-[#6B7280] pl-8 pr-3 py-2 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C]"
+                />
+              </div>
+
               <div className="max-h-44 overflow-y-auto studio-scroll divide-y divide-white/[0.05] border border-white/[0.08] rounded-lg bg-[#111317]">
-                {libraryTracks.map((track) => {
-                  const checked = selectedIds.includes(track.id);
-                  return (
-                    <button
-                      key={track.id}
-                      type="button"
-                      onClick={() => toggleTrack(track.id)}
-                      className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-white/[0.04] transition-colors"
-                    >
-                      <span
-                        className={`w-4 h-4 rounded border inline-flex items-center justify-center shrink-0 ${
-                          checked
-                            ? 'bg-[#E5A93C] border-[#E5A93C] text-[#0E0F12]'
-                            : 'border-white/[0.25]'
-                        }`}
+                {libraryTracks
+                  .filter((track) =>
+                    matchesTrackSearch(track, normalizeSearchText(trackSearch))
+                  )
+                  .map((track) => {
+                    const checked = selectedIds.includes(track.id);
+                    return (
+                      <button
+                        key={track.id}
+                        type="button"
+                        onClick={() => toggleTrack(track.id)}
+                        className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-white/[0.04] transition-colors"
                       >
-                        {checked && <Check className="w-3 h-3 stroke-[3]" />}
-                      </span>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-xs font-medium text-[#F4F4F5] truncate">{track.title}</p>
-                        <p className="text-[11px] text-[#9CA3AF] truncate">{track.artist}</p>
-                      </div>
-                      <span className="font-mono-tabular text-[11px] text-[#9CA3AF] shrink-0">
-                        {track.duration > 0 ? formatTime(track.duration) : '--:--'}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <span
+                          className={`w-4 h-4 rounded border inline-flex items-center justify-center shrink-0 ${
+                            checked
+                              ? 'bg-[#E5A93C] border-[#E5A93C] text-[#0E0F12]'
+                              : 'border-white/[0.25]'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                        </span>
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium text-[#F4F4F5] truncate">{track.title}</p>
+                          <p className="text-[11px] text-[#9CA3AF] truncate">{track.artist}</p>
+                        </div>
+                        <span className="font-mono-tabular text-[11px] text-[#9CA3AF] shrink-0">
+                          {track.duration > 0 ? formatTime(track.duration) : '--:--'}
+                        </span>
+                      </button>
+                    );
+                  })}
               </div>
             </div>
           )}

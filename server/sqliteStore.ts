@@ -21,7 +21,8 @@ interface UserRow {
 
 interface TrackRow {
   id: string;
-  user_id: string;
+  user_id: string | null;
+  uploader_name: string;
   title: string;
   artist: string;
   album: string;
@@ -105,7 +106,8 @@ function ensureSqlite(): {
 
     CREATE TABLE IF NOT EXISTS tracks (
       id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
+      user_id TEXT,
+      uploader_name TEXT NOT NULL DEFAULT 'Thành viên',
       title TEXT NOT NULL,
       artist TEXT NOT NULL,
       album TEXT NOT NULL DEFAULT '',
@@ -117,10 +119,10 @@ function ensureSqlite(): {
       cover_data_url TEXT,
       play_order INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_tracks_user_order ON tracks(user_id, play_order);
+    CREATE INDEX IF NOT EXISTS idx_tracks_created_at ON tracks(created_at DESC);
 
     CREATE TABLE IF NOT EXISTS albums (
       id TEXT PRIMARY KEY,
@@ -152,6 +154,60 @@ function ensureSqlite(): {
 
     CREATE INDEX IF NOT EXISTS idx_album_tracks_album_id ON album_tracks(album_id);
   `);
+
+  // Safe migration if existing tracks table had NOT NULL user_id or lacked uploader_name
+  const cols = db.prepare('PRAGMA table_info(tracks)').all() as Array<{
+    name: string;
+    notnull: number;
+  }>;
+  const userIdCol = cols.find((c) => c.name === 'user_id');
+  const hasUploaderName = cols.some((c) => c.name === 'uploader_name');
+
+  if ((userIdCol && userIdCol.notnull === 1) || !hasUploaderName) {
+    db.pragma('foreign_keys = OFF');
+    const migrateTx = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE tracks_v2 (
+          id TEXT PRIMARY KEY,
+          user_id TEXT,
+          uploader_name TEXT NOT NULL DEFAULT 'Thành viên',
+          title TEXT NOT NULL,
+          artist TEXT NOT NULL,
+          album TEXT NOT NULL DEFAULT '',
+          duration REAL NOT NULL DEFAULT 0,
+          size INTEGER NOT NULL DEFAULT 0,
+          format TEXT NOT NULL DEFAULT 'AUDIO',
+          mime_type TEXT NOT NULL DEFAULT 'audio/mpeg',
+          file_name TEXT NOT NULL,
+          cover_data_url TEXT,
+          play_order INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+      `);
+      if (hasUploaderName) {
+        db.exec(`
+          INSERT INTO tracks_v2
+          (id, user_id, uploader_name, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at)
+          SELECT id, user_id, uploader_name, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at FROM tracks;
+        `);
+      } else {
+        db.exec(`
+          INSERT INTO tracks_v2
+          (id, user_id, uploader_name, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at)
+          SELECT t.id, t.user_id, COALESCE(u.display_name, 'Thành viên'), t.title, t.artist, t.album, t.duration, t.size, t.format, t.mime_type, t.file_name, t.cover_data_url, t.play_order, t.created_at
+          FROM tracks t LEFT JOIN users u ON u.id = t.user_id;
+        `);
+      }
+      db.exec(`
+        DROP TABLE tracks;
+        ALTER TABLE tracks_v2 RENAME TO tracks;
+        CREATE INDEX IF NOT EXISTS idx_tracks_created_at ON tracks(created_at DESC);
+      `);
+    });
+    migrateTx();
+    db.pragma('foreign_keys = ON');
+  }
 
   sqliteInstance = db;
   cachedDataDir = dataDir;
@@ -275,18 +331,17 @@ export class SqliteStore implements DatabaseStore {
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
   }
 
-  async listTracks(userId: string): Promise<ClientTrackDto[]> {
+  async listTracks(viewerUserId: string | null): Promise<ClientTrackDto[]> {
     const { db } = ensureSqlite();
     const rows = db
       .prepare(
-        `SELECT id, user_id, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at
+        `SELECT id, user_id, uploader_name, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at
          FROM tracks
-         WHERE user_id = ?
-         ORDER BY play_order ASC, created_at ASC`
+         ORDER BY created_at DESC`
       )
-      .all(userId) as TrackRow[];
+      .all() as TrackRow[];
 
-    return rows.map((row) => ({
+    return rows.map((row, idx) => ({
       id: row.id,
       title: row.title,
       artist: row.artist,
@@ -295,17 +350,19 @@ export class SqliteStore implements DatabaseStore {
       size: row.size,
       format: row.format,
       addedAt: row.created_at,
-      order: row.play_order,
+      order: idx,
       coverDataUrl: row.cover_data_url ?? undefined,
       objectUrl: `/api/tracks/${encodeURIComponent(row.id)}/audio`,
+      uploaderName: row.uploader_name || 'Thành viên',
+      isOwner: Boolean(viewerUserId && row.user_id === viewerUserId),
     }));
   }
 
-  async getNextTrackOrder(userId: string): Promise<number> {
+  async getNextTrackOrder(): Promise<number> {
     const { db } = ensureSqlite();
     const row = db
-      .prepare('SELECT COALESCE(MAX(play_order), -1) as maxOrder FROM tracks WHERE user_id = ?')
-      .get(userId) as { maxOrder: number };
+      .prepare('SELECT COALESCE(MAX(play_order), -1) as maxOrder FROM tracks')
+      .get() as { maxOrder: number };
     return row.maxOrder + 1;
   }
 
@@ -313,15 +370,18 @@ export class SqliteStore implements DatabaseStore {
     return null;
   }
 
-  async insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]> {
+  async insertTracks(
+    items: StoredTrackInput[],
+    viewerUserId: string | null
+  ): Promise<ClientTrackDto[]> {
     const { db, uploadsDir } = ensureSqlite();
     const inserted: ClientTrackDto[] = [];
 
     const tx = db.transaction(() => {
       const stmt = db.prepare(
         `INSERT INTO tracks
-         (id, user_id, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, user_id, uploader_name, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const item of items) {
@@ -336,6 +396,7 @@ export class SqliteStore implements DatabaseStore {
         stmt.run(
           item.id,
           item.userId,
+          item.uploaderName,
           item.title,
           item.artist,
           item.album,
@@ -360,6 +421,8 @@ export class SqliteStore implements DatabaseStore {
           order: item.playOrder,
           coverDataUrl: item.coverDataUrl ?? undefined,
           objectUrl: `/api/tracks/${encodeURIComponent(item.id)}/audio`,
+          uploaderName: item.uploaderName,
+          isOwner: Boolean(viewerUserId && item.userId === viewerUserId),
         });
       }
     });
@@ -369,13 +432,12 @@ export class SqliteStore implements DatabaseStore {
   }
 
   async getTrackAudioInfo(
-    trackId: string,
-    userId: string
+    trackId: string
   ): Promise<{ fileName: string; mimeType: string; size: number } | null> {
     const { db } = ensureSqlite();
     const row = db
-      .prepare('SELECT file_name, mime_type, size FROM tracks WHERE id = ? AND user_id = ?')
-      .get(trackId, userId) as
+      .prepare('SELECT file_name, mime_type, size FROM tracks WHERE id = ?')
+      .get(trackId) as
       | { file_name: string; mime_type: string; size: number }
       | undefined;
 
@@ -394,52 +456,26 @@ export class SqliteStore implements DatabaseStore {
     return null;
   }
 
-  async reorderTracks(userId: string, orderedIds: string[]): Promise<void> {
-    const { db } = ensureSqlite();
-    const tx = db.transaction(() => {
-      const stmt = db.prepare(
-        'UPDATE tracks SET play_order = ? WHERE id = ? AND user_id = ?'
-      );
-      orderedIds.forEach((id, idx) => {
-        stmt.run(idx, id, userId);
-      });
-    });
-    tx();
-  }
-
-  async deleteTrack(trackId: string, userId: string): Promise<boolean> {
+  async deleteTrack(
+    trackId: string,
+    userId: string
+  ): Promise<'deleted' | 'not_found' | 'forbidden'> {
     const { db } = ensureSqlite();
     const row = db
-      .prepare('SELECT file_name FROM tracks WHERE id = ? AND user_id = ?')
-      .get(trackId, userId) as { file_name: string } | undefined;
+      .prepare('SELECT user_id, file_name FROM tracks WHERE id = ?')
+      .get(trackId) as { user_id: string | null; file_name: string } | undefined;
 
-    if (!row) return false;
+    if (!row) return 'not_found';
+    if (row.user_id !== userId) return 'forbidden';
 
     const tx = db.transaction(() => {
-      db.prepare('DELETE FROM album_tracks WHERE track_id = ? AND user_id = ?').run(trackId, userId);
+      db.prepare('DELETE FROM album_tracks WHERE track_id = ?').run(trackId);
       db.prepare('DELETE FROM tracks WHERE id = ? AND user_id = ?').run(trackId, userId);
     });
     tx();
 
     deleteUploadFileSafely(row.file_name);
-    return true;
-  }
-
-  async clearTracks(userId: string): Promise<void> {
-    const { db } = ensureSqlite();
-    const rows = db
-      .prepare('SELECT file_name FROM tracks WHERE user_id = ?')
-      .all(userId) as Array<{ file_name: string }>;
-
-    const tx = db.transaction(() => {
-      db.prepare('DELETE FROM album_tracks WHERE user_id = ?').run(userId);
-      db.prepare('DELETE FROM tracks WHERE user_id = ?').run(userId);
-    });
-    tx();
-
-    for (const row of rows) {
-      deleteUploadFileSafely(row.file_name);
-    }
+    return 'deleted';
   }
 
   async listAlbums(userId: string): Promise<ClientAlbumDto[]> {
@@ -495,13 +531,7 @@ export class SqliteStore implements DatabaseStore {
     description: string;
     coverIndex: number;
     createdAt: number;
-    tracks: Array<{
-      trackId: string;
-      title: string;
-      artist: string;
-      duration: number;
-      format: string;
-    }>;
+    trackIds: string[];
   }): Promise<ClientAlbumDto | null> {
     const { db } = ensureSqlite();
     const tx = db.transaction(() => {
@@ -509,22 +539,31 @@ export class SqliteStore implements DatabaseStore {
         'INSERT INTO albums (id, user_id, title, description, cover_index, created_at) VALUES (?, ?, ?, ?, ?, ?)'
       ).run(input.id, input.userId, input.title, input.description, input.coverIndex, input.createdAt);
 
-      const stmt = db.prepare(
+      const lookupStmt = db.prepare(
+        'SELECT id, title, artist, duration, format FROM tracks WHERE id = ?'
+      );
+      const insertStmt = db.prepare(
         `INSERT OR IGNORE INTO album_tracks
          (id, album_id, user_id, track_id, title, artist, duration, format, position, added_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
-      input.tracks.forEach((t, idx) => {
-        stmt.run(
+      const uniqueIds = Array.from(new Set(input.trackIds)).slice(0, 200);
+      uniqueIds.forEach((tid, idx) => {
+        const sharedTrack = lookupStmt.get(tid) as
+          | { id: string; title: string; artist: string; duration: number; format: string }
+          | undefined;
+        if (!sharedTrack) return;
+
+        insertStmt.run(
           crypto.randomUUID(),
           input.id,
           input.userId,
-          t.trackId,
-          t.title,
-          t.artist,
-          t.duration,
-          t.format,
+          sharedTrack.id,
+          sharedTrack.title,
+          sharedTrack.artist,
+          sharedTrack.duration,
+          sharedTrack.format,
           idx,
           input.createdAt + idx
         );
@@ -548,10 +587,6 @@ export class SqliteStore implements DatabaseStore {
     albumId: string;
     userId: string;
     trackId: string;
-    title: string;
-    artist: string;
-    duration: number;
-    format: string;
   }): Promise<{ status: 'ok'; album: ClientAlbumDto } | { status: 'not_found' | 'conflict' }> {
     const { db } = ensureSqlite();
     const album = db
@@ -559,6 +594,14 @@ export class SqliteStore implements DatabaseStore {
       .get(input.albumId, input.userId) as { id: string } | undefined;
 
     if (!album) return { status: 'not_found' };
+
+    const sharedTrack = db
+      .prepare('SELECT id, title, artist, duration, format FROM tracks WHERE id = ?')
+      .get(input.trackId) as
+      | { id: string; title: string; artist: string; duration: number; format: string }
+      | undefined;
+
+    if (!sharedTrack) return { status: 'not_found' };
 
     const existing = db
       .prepare('SELECT id FROM album_tracks WHERE album_id = ? AND track_id = ?')
@@ -578,11 +621,11 @@ export class SqliteStore implements DatabaseStore {
       crypto.randomUUID(),
       input.albumId,
       input.userId,
-      input.trackId,
-      input.title,
-      input.artist,
-      input.duration,
-      input.format,
+      sharedTrack.id,
+      sharedTrack.title,
+      sharedTrack.artist,
+      sharedTrack.duration,
+      sharedTrack.format,
       maxPosRow.maxPos + 1,
       Date.now()
     );

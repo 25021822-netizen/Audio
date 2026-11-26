@@ -10,6 +10,7 @@ import {
 import {
   AlertCircle,
   CheckCircle2,
+  CloudUpload,
   Disc3,
   FolderPlus,
   ListMusic,
@@ -38,8 +39,12 @@ import { AuthModal } from './components/AuthModal';
 import { CoverArtwork } from './components/CoverArtwork';
 import { CreateAlbumModal } from './components/CreateAlbumModal';
 import { EqualizerPanel } from './components/EqualizerPanel';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PlaylistQueue } from './components/PlaylistQueue';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ShortcutModal } from './components/ShortcutModal';
+import { PendingUploadItem, UploadMetadataModal } from './components/UploadMetadataModal';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   Album,
   DEFAULT_COVERS,
@@ -53,17 +58,16 @@ import {
 } from './types/music';
 import {
   addTrackToAlbumApi,
-  clearTracksInDb,
   createAlbumApi,
   deleteAlbumApi,
   deleteTrackFromDb,
   fetchAlbums,
   fetchAuthenticatedAudioBlobUrl,
   fetchCurrentSession,
-  fetchUserTracks,
+  fetchSharedTracks,
+  getAuthToken,
   logoutAccount,
   removeTrackFromAlbumApi,
-  reorderTracksInDb,
   uploadTracksToDb,
 } from './utils/apiClient';
 import {
@@ -74,13 +78,19 @@ import {
   parseAudioFile,
 } from './utils/audioMetadata';
 import {
-  clearAllStoredTracks,
+  cacheSharedTrackForOffline,
   deleteStoredTrack,
+  getOfflineTrackRecord,
+  loadAlbumsCache,
+  loadCachedUser,
   loadPreferences,
   loadStoredTracks,
+  saveAlbumsCache,
+  saveCachedUser,
+  saveOfflineUploadedTrack,
   savePreferences,
   saveTrackRecords,
-  updateTrackOrders,
+  storedRecordToTrack,
 } from './utils/musicStorage';
 
 interface ToastMessage {
@@ -100,6 +110,30 @@ function revokeBlobUrls(list: Track[]): void {
       URL.revokeObjectURL(track.objectUrl);
     }
   }
+}
+
+function mergeSharedWithStoredRecords(
+  sharedTracks: Track[],
+  storedRecords: StoredTrackRecord[]
+): Track[] {
+  const storedById = new Map(storedRecords.map((r) => [r.id, r]));
+
+  const mergedShared = sharedTracks.map((track) => {
+    const cached = storedById.get(track.id);
+    if (!cached) return track;
+    return {
+      ...track,
+      isCachedOffline: true,
+      objectUrl: URL.createObjectURL(cached.fileBlob),
+    };
+  });
+
+  const sharedIds = new Set(sharedTracks.map((t) => t.id));
+  const localOnlyTracks = storedRecords
+    .filter((r) => r.isLocalOnly && !sharedIds.has(r.id))
+    .map(storedRecordToTrack);
+
+  return [...localOnlyTracks, ...mergedShared];
 }
 
 export default function App() {
@@ -129,7 +163,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
-  // Auth & Album state (SQLite backend)
+  // Auth & Album state
   const [user, setUser] = useState<UserAccount | null>(null);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null);
@@ -137,11 +171,24 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
   const [authContextMessage, setAuthContextMessage] = useState<string | undefined>(undefined);
   const [isCreateAlbumOpen, setIsCreateAlbumOpen] = useState(false);
+  const [preselectedAlbumTrackIds, setPreselectedAlbumTrackIds] = useState<string[]>([]);
   const pendingCreateAlbumRef = useRef(false);
+  const pendingAlbumTrackIdRef = useRef<string | null>(null);
 
   // Global song search state
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchResultsOpen, setIsSearchResultsOpen] = useState(false);
+
+  // Pending upload prompt state (asks user for song title & artist)
+  const [pendingUploadItems, setPendingUploadItems] = useState<PendingUploadItem[]>([]);
+  const skippedFilesCountRef = useRef(0);
+
+  // Offline / PWA state
+  const isOnline = useOnlineStatus();
+  const [cachingTrackIds, setCachingTrackIds] = useState<Set<string>>(() => new Set());
+  const [isCachingAlbumId, setIsCachingAlbumId] = useState<string | null>(null);
+  const [isSyncingLocalTracks, setIsSyncingLocalTracks] = useState(false);
+  const wasOfflineRef = useRef(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -192,63 +239,77 @@ export default function App() {
     });
   }, [repeatMode, isShuffle, volume, isMuted, playbackRate, eqPresetId, eqGains, currentTrackId]);
 
-  const loadGuestLibrary = useCallback(async (): Promise<Track[]> => {
-    const records = await loadStoredTracks();
-    return records.map((rec) => ({
-      id: rec.id,
-      title: rec.title,
-      artist: rec.artist,
-      album: rec.album,
-      duration: rec.duration,
-      size: rec.size,
-      format: rec.format,
-      addedAt: rec.addedAt,
-      order: rec.order,
-      coverDataUrl: rec.coverDataUrl,
-      objectUrl: URL.createObjectURL(rec.fileBlob),
-    }));
-  }, []);
-
-  // Initial load: check SQLite session; load tracks from SQLite if logged in, else guest IndexedDB
+  // Initial load: load online catalog merged with IndexedDB offline cache, or pure offline cache when offline
   useEffect(() => {
     let active = true;
 
     async function bootstrap() {
       try {
-        const session = await fetchCurrentSession();
+        const storedRecords = await loadStoredTracks();
         if (!active) return;
 
-        if (session.user) {
-          setUser(session.user);
-          const [dbTracks, dbAlbums] = await Promise.all([fetchUserTracks(), fetchAlbums()]);
-          if (!active) return;
-          setTracks(dbTracks);
-          setAlbums(dbAlbums);
-          if (dbTracks.length > 0) {
-            setCurrentTrackId((prev) =>
-              prev && dbTracks.some((t) => t.id === prev) ? prev : dbTracks[0].id
-            );
-          } else {
-            setCurrentTrackId(null);
-          }
-          setIsInitializing(false);
-          return;
-        }
-      } catch {
-        // Fallback to guest mode if server session check fails
-      }
+        let loadedOnline = false;
+        if (navigator.onLine) {
+          try {
+            const [session, sharedTracks] = await Promise.all([
+              fetchCurrentSession().catch(() => ({ user: null })),
+              fetchSharedTracks(),
+            ]);
+            if (!active) return;
 
-      const guestTracks = await loadGuestLibrary();
-      if (!active) return;
-      setTracks(guestTracks);
-      if (guestTracks.length > 0) {
-        setCurrentTrackId((prev) =>
-          prev && guestTracks.some((t) => t.id === prev) ? prev : guestTracks[0].id
-        );
-      } else {
-        setCurrentTrackId(null);
+            let userAlbums: Album[] = [];
+            if (session.user) {
+              setUser(session.user);
+              void saveCachedUser(session.user);
+              userAlbums = await fetchAlbums().catch(() => []);
+              void saveAlbumsCache(userAlbums);
+            } else {
+              setUser(null);
+              void saveCachedUser(null);
+              void saveAlbumsCache([]);
+            }
+
+            if (!active) return;
+            const merged = mergeSharedWithStoredRecords(sharedTracks, storedRecords);
+            setTracks(merged);
+            setAlbums(userAlbums);
+            setCurrentTrackId((prev) =>
+              prev && merged.some((t) => t.id === prev)
+                ? prev
+                : merged.length > 0
+                ? merged[0].id
+                : null
+            );
+            loadedOnline = true;
+          } catch {
+            loadedOnline = false;
+          }
+        }
+
+        if (!loadedOnline && active) {
+          const [cachedUser, cachedAlbums] = await Promise.all([
+            loadCachedUser(),
+            loadAlbumsCache(),
+          ]);
+          if (!active) return;
+
+          const offlineTracks = storedRecords.map(storedRecordToTrack);
+          setUser(cachedUser);
+          setAlbums(cachedAlbums);
+          setTracks(offlineTracks);
+          setCurrentTrackId((prev) =>
+            prev && offlineTracks.some((t) => t.id === prev)
+              ? prev
+              : offlineTracks.length > 0
+              ? offlineTracks[0].id
+              : null
+          );
+        }
+      } finally {
+        if (active) {
+          setIsInitializing(false);
+        }
       }
-      setIsInitializing(false);
     }
 
     void bootstrap();
@@ -257,7 +318,60 @@ export default function App() {
       active = false;
       revokeBlobUrls(tracksRef.current);
     };
-  }, [loadGuestLibrary]);
+  }, []);
+
+  // Keep cached albums synced in IndexedDB whenever updated online
+  useEffect(() => {
+    if (isOnline && user) {
+      void saveAlbumsCache(albums);
+    }
+  }, [albums, isOnline, user]);
+
+  // Refresh shared library when coming back online
+  useEffect(() => {
+    if (!isOnline) {
+      wasOfflineRef.current = true;
+      return;
+    }
+
+    if (!wasOfflineRef.current) return;
+    wasOfflineRef.current = false;
+
+    let active = true;
+    async function syncAfterReconnect() {
+      try {
+        const [storedRecords, session, sharedTracks] = await Promise.all([
+          loadStoredTracks(),
+          fetchCurrentSession().catch(() => ({ user: null })),
+          fetchSharedTracks(),
+        ]);
+        if (!active) return;
+
+        let nextAlbums: Album[] = [];
+        if (session.user) {
+          setUser(session.user);
+          void saveCachedUser(session.user);
+          nextAlbums = await fetchAlbums().catch(() => []);
+          void saveAlbumsCache(nextAlbums);
+        }
+
+        const merged = mergeSharedWithStoredRecords(sharedTracks, storedRecords);
+        revokeBlobUrls(tracksRef.current);
+        setTracks(merged);
+        if (session.user) {
+          setAlbums(nextAlbums);
+        }
+        showToast('Đã kết nối lại mạng và cập nhật kho nhạc.');
+      } catch {
+        // Keep current offline list if reconnect check fails
+      }
+    }
+
+    void syncAfterReconnect();
+    return () => {
+      active = false;
+    };
+  }, [isOnline, showToast]);
 
   const openAuthModal = useCallback((mode: 'login' | 'register', message?: string) => {
     setAuthModalMode(mode);
@@ -268,16 +382,28 @@ export default function App() {
   const handleAuthenticated = useCallback(
     async (authedUser: UserAccount) => {
       setUser(authedUser);
+      void saveCachedUser(authedUser);
       setActiveAlbumId(null);
       blobFallbackAttemptedRef.current.clear();
 
       try {
-        const [dbTracks, dbAlbums] = await Promise.all([fetchUserTracks(), fetchAlbums()]);
+        const [storedRecords, sharedTracks, dbAlbums] = await Promise.all([
+          loadStoredTracks(),
+          fetchSharedTracks(),
+          fetchAlbums(),
+        ]);
+        const merged = mergeSharedWithStoredRecords(sharedTracks, storedRecords);
         revokeBlobUrls(tracksRef.current);
-        setTracks(dbTracks);
+        setTracks(merged);
         setAlbums(dbAlbums);
-        setIsPlaying(false);
-        setCurrentTrackId(dbTracks.length > 0 ? dbTracks[0].id : null);
+        void saveAlbumsCache(dbAlbums);
+        setCurrentTrackId((prev) =>
+          prev && merged.some((t) => t.id === prev)
+            ? prev
+            : merged.length > 0
+            ? merged[0].id
+            : null
+        );
       } catch {
         setAlbums([]);
       }
@@ -286,6 +412,9 @@ export default function App() {
 
       if (pendingCreateAlbumRef.current) {
         pendingCreateAlbumRef.current = false;
+        const pendingId = pendingAlbumTrackIdRef.current;
+        pendingAlbumTrackIdRef.current = null;
+        setPreselectedAlbumTrackIds(pendingId ? [pendingId] : []);
         setIsCreateAlbumOpen(true);
       }
     },
@@ -294,18 +423,33 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     await logoutAccount();
-    revokeBlobUrls(tracksRef.current);
     setUser(null);
+    void saveCachedUser(null);
+    void saveAlbumsCache([]);
     setAlbums([]);
     setActiveAlbumId(null);
-    setIsPlaying(false);
     blobFallbackAttemptedRef.current.clear();
 
-    const guestTracks = await loadGuestLibrary();
-    setTracks(guestTracks);
-    setCurrentTrackId(guestTracks.length > 0 ? guestTracks[0].id : null);
+    try {
+      const [storedRecords, sharedTracks] = await Promise.all([
+        loadStoredTracks(),
+        fetchSharedTracks(),
+      ]);
+      const merged = mergeSharedWithStoredRecords(sharedTracks, storedRecords);
+      revokeBlobUrls(tracksRef.current);
+      setTracks(merged);
+      setCurrentTrackId((prev) =>
+        prev && merged.some((t) => t.id === prev)
+          ? prev
+          : merged.length > 0
+          ? merged[0].id
+          : null
+      );
+    } catch {
+      // Keep current shared tracks if refresh fails
+    }
     showToast('Đã đăng xuất tài khoản.');
-  }, [loadGuestLibrary, showToast]);
+  }, [showToast]);
 
   const activeAlbum = useMemo(
     () => albums.find((a) => a.id === activeAlbumId) ?? null,
@@ -473,6 +617,20 @@ export default function App() {
 
   const selectAndPlayTrack = useCallback(
     (trackId: string) => {
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (
+        target &&
+        !isOnline &&
+        !target.isCachedOffline &&
+        !target.objectUrl.startsWith('blob:')
+      ) {
+        showToast(
+          `"${target.title}" chưa được lưu ngoại tuyến. Hãy kết nối mạng để phát.`,
+          'error'
+        );
+        return;
+      }
+
       if (trackId === currentTrackId && audioRef.current) {
         if (isPlaying) {
           audioRef.current.pause();
@@ -489,7 +647,7 @@ export default function App() {
         playedHistoryRef.current.push(trackId);
       }
     },
-    [currentTrackId, isPlaying, playAudioElement]
+    [currentTrackId, isOnline, isPlaying, playAudioElement, showToast]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -497,8 +655,15 @@ export default function App() {
     if (!audio || queueTracks.length === 0) return;
 
     if (!currentTrackId || !queueTracks.some((t) => t.id === currentTrackId)) {
+      const firstPlayable = isOnline
+        ? queueTracks[0]
+        : queueTracks.find((t) => t.isCachedOffline || t.objectUrl.startsWith('blob:'));
+      if (!firstPlayable) {
+        showToast('Chưa có bài hát nào được lưu để nghe ngoại tuyến.', 'error');
+        return;
+      }
       shouldAutoPlayRef.current = true;
-      setCurrentTrackId(queueTracks[0].id);
+      setCurrentTrackId(firstPlayable.id);
       return;
     }
 
@@ -508,11 +673,18 @@ export default function App() {
     } else {
       void playAudioElement();
     }
-  }, [queueTracks, currentTrackId, isPlaying, playAudioElement]);
+  }, [queueTracks, currentTrackId, isOnline, isPlaying, playAudioElement, showToast]);
 
   const handleNextTrack = useCallback(
     (autoTriggered = false) => {
-      if (queueTracks.length === 0) return;
+      const candidatePool = isOnline
+        ? queueTracks
+        : queueTracks.filter((t) => t.isCachedOffline || t.objectUrl.startsWith('blob:'));
+
+      if (candidatePool.length === 0) {
+        setIsPlaying(false);
+        return;
+      }
 
       if (autoTriggered && repeatMode === 'one' && currentTrackId) {
         const audio = audioRef.current;
@@ -525,25 +697,25 @@ export default function App() {
 
       let nextTrack: Track | undefined;
 
-      if (isShuffle && queueTracks.length > 1) {
-        const unplayed = queueTracks.filter(
+      if (isShuffle && candidatePool.length > 1) {
+        const unplayed = candidatePool.filter(
           (t) => t.id !== currentTrackId && !playedHistoryRef.current.includes(t.id) && !t.hasError
         );
         if (unplayed.length > 0) {
           nextTrack = unplayed[Math.floor(Math.random() * unplayed.length)];
         } else if (repeatMode === 'all' || !autoTriggered) {
           playedHistoryRef.current = currentTrackId ? [currentTrackId] : [];
-          const pool = queueTracks.filter((t) => t.id !== currentTrackId && !t.hasError);
+          const pool = candidatePool.filter((t) => t.id !== currentTrackId && !t.hasError);
           nextTrack =
-            pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : queueTracks[0];
+            pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : candidatePool[0];
         }
       } else {
-        const idx = queueTracks.findIndex((t) => t.id === currentTrackId);
+        const idx = candidatePool.findIndex((t) => t.id === currentTrackId);
         const nextIdx = idx + 1;
-        if (nextIdx < queueTracks.length) {
-          nextTrack = queueTracks[nextIdx];
+        if (nextIdx < candidatePool.length) {
+          nextTrack = candidatePool[nextIdx];
         } else if (repeatMode === 'all' || !autoTriggered) {
-          nextTrack = queueTracks[0];
+          nextTrack = candidatePool[0];
         }
       }
 
@@ -564,7 +736,7 @@ export default function App() {
         playedHistoryRef.current.push(nextTrack.id);
       }
     },
-    [queueTracks, repeatMode, currentTrackId, isShuffle, playAudioElement]
+    [queueTracks, repeatMode, currentTrackId, isOnline, isShuffle, playAudioElement]
   );
 
   const handlePrevTrack = useCallback(() => {
@@ -629,84 +801,146 @@ export default function App() {
         return;
       }
 
-      setIsUploading(true);
-      const baseOrder =
-        tracksRef.current.length > 0
-          ? Math.max(...tracksRef.current.map((t) => t.order)) + 1
-          : 0;
-      const now = Date.now();
+      skippedFilesCountRef.current = files.length - audioFiles.length;
 
       try {
-        // Parse metadata & duration locally first
         const parsedItems = await Promise.all(
           audioFiles.map(async (file, index) => {
             const tempUrl = URL.createObjectURL(file);
             const meta = await parseAudioFile(file, tempUrl);
-            return { file, tempUrl, meta, index };
+            const detectedArtist =
+              meta.artist === 'Nghệ sĩ chưa rõ' ? '' : meta.artist;
+            return {
+              key: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+              file,
+              tempUrl,
+              title: meta.title,
+              artist: detectedArtist,
+              album: meta.album,
+              duration: meta.duration,
+              format: meta.format,
+              coverDataUrl: meta.coverDataUrl,
+            } satisfies PendingUploadItem;
           })
         );
 
-        let newTracks: Track[] = [];
+        setPendingUploadItems((prev) => {
+          for (const old of prev) {
+            if (old.tempUrl.startsWith('blob:')) {
+              URL.revokeObjectURL(old.tempUrl);
+            }
+          }
+          return parsedItems;
+        });
+      } catch {
+        showToast('Không thể đọc thông tin tệp âm thanh.', 'error');
+      }
+    },
+    [showToast]
+  );
 
-        if (user) {
-          // Authenticated: persist files & metadata directly into SQLite database
-          for (const item of parsedItems) {
+  const handleCancelUploadModal = useCallback(() => {
+    setPendingUploadItems((prev) => {
+      for (const item of prev) {
+        if (item.tempUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(item.tempUrl);
+        }
+      }
+      return [];
+    });
+    skippedFilesCountRef.current = 0;
+  }, []);
+
+  const handleConfirmUpload = useCallback(
+    async (finalItems: PendingUploadItem[]) => {
+      if (finalItems.length === 0) return;
+
+      setIsUploading(true);
+
+      const saveOfflineBatch = async (reasonOffline: boolean) => {
+        const baseOrder = tracksRef.current.length;
+        const offlineTracks = await Promise.all(
+          finalItems.map((item, index) =>
+            saveOfflineUploadedTrack({
+              file: item.file,
+              title: item.title,
+              artist: item.artist,
+              album: item.album,
+              duration: item.duration,
+              format: item.format,
+              coverDataUrl: item.coverDataUrl,
+              uploaderName: user?.displayName || 'Thiết bị này (offline)',
+              order: baseOrder + index,
+            })
+          )
+        );
+
+        for (const item of finalItems) {
+          if (item.tempUrl.startsWith('blob:')) {
             URL.revokeObjectURL(item.tempUrl);
           }
-
-          newTracks = await uploadTracksToDb(
-            parsedItems.map((item) => ({
-              file: item.file,
-              title: item.meta.title,
-              artist: item.meta.artist,
-              album: item.meta.album,
-              duration: item.meta.duration,
-              format: item.meta.format,
-              coverDataUrl: item.meta.coverDataUrl,
-            }))
-          );
-        } else {
-          // Guest mode: persist locally in browser IndexedDB
-          const recordsToSave: StoredTrackRecord[] = [];
-          newTracks = parsedItems.map((item) => {
-            const id = `${now}-${item.index}-${Math.random().toString(36).slice(2, 8)}`;
-            const track: Track = {
-              id,
-              title: item.meta.title,
-              artist: item.meta.artist,
-              album: item.meta.album,
-              duration: item.meta.duration,
-              size: item.file.size,
-              format: item.meta.format,
-              addedAt: now + item.index,
-              order: baseOrder + item.index,
-              coverDataUrl: item.meta.coverDataUrl,
-              objectUrl: item.tempUrl,
-            };
-
-            recordsToSave.push({
-              id: track.id,
-              title: track.title,
-              artist: track.artist,
-              album: track.album,
-              duration: track.duration,
-              size: track.size,
-              format: track.format,
-              addedAt: track.addedAt,
-              order: track.order,
-              coverDataUrl: track.coverDataUrl,
-              fileBlob: item.file,
-            });
-
-            return track;
-          });
-          void saveTrackRecords(recordsToSave);
         }
 
         const wasPlaying = isPlaying;
         const hadTracks = tracksRef.current.length > 0;
 
-        setTracks((prev) => [...prev, ...newTracks]);
+        setPendingUploadItems([]);
+        setTracks((prev) => [...offlineTracks, ...prev]);
+        setActiveAlbumId(null);
+
+        if (offlineTracks.length > 0) {
+          const firstNewId = offlineTracks[0].id;
+          if (!wasPlaying || !hadTracks) {
+            shouldAutoPlayRef.current = true;
+            setCurrentTrackId(firstNewId);
+            playedHistoryRef.current = [firstNewId];
+          }
+          showToast(
+            reasonOffline
+              ? `Đang ngoại tuyến: đã lưu ${offlineTracks.length} bài hát vào thiết bị để phát ngay.`
+              : `Không thể kết nối máy chủ: đã lưu ${offlineTracks.length} bài hát vào bộ nhớ ngoại tuyến.`
+          );
+        }
+      };
+
+      try {
+        if (!navigator.onLine) {
+          await saveOfflineBatch(true);
+          return;
+        }
+
+        let newTracks: Track[];
+        try {
+          newTracks = await uploadTracksToDb(
+            finalItems.map((item) => ({
+              file: item.file,
+              title: item.title,
+              artist: item.artist,
+              album: item.album,
+              duration: item.duration,
+              format: item.format,
+              coverDataUrl: item.coverDataUrl,
+            }))
+          );
+        } catch (uploadErr) {
+          if (!navigator.onLine || uploadErr instanceof TypeError) {
+            await saveOfflineBatch(false);
+            return;
+          }
+          throw uploadErr;
+        }
+
+        for (const item of finalItems) {
+          if (item.tempUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(item.tempUrl);
+          }
+        }
+
+        const wasPlaying = isPlaying;
+        const hadTracks = tracksRef.current.length > 0;
+
+        setPendingUploadItems([]);
+        setTracks((prev) => [...newTracks, ...prev]);
         setActiveAlbumId(null);
 
         if (newTracks.length > 0) {
@@ -716,13 +950,11 @@ export default function App() {
             setCurrentTrackId(firstNewId);
             playedHistoryRef.current = [firstNewId];
             showToast(
-              user
-                ? `Đã lưu ${newTracks.length} bài hát vào tài khoản và bắt đầu phát liên tục.`
-                : `Đã tải lên ${newTracks.length} bài hát và bắt đầu phát danh sách liên tục.`
+              `Đã thêm ${newTracks.length} bài hát vào kho nhạc chung và bắt đầu phát liên tục.`
             );
           } else {
             showToast(
-              `Đã thêm ${newTracks.length} bài hát vào hàng đợi liên tục.`,
+              `Đã thêm ${newTracks.length} bài hát vào kho nhạc chung.`,
               'info',
               'Phát ngay',
               () => {
@@ -733,8 +965,9 @@ export default function App() {
           }
         }
 
-        if (audioFiles.length < files.length) {
-          const skipped = files.length - audioFiles.length;
+        const skipped = skippedFilesCountRef.current;
+        skippedFilesCountRef.current = 0;
+        if (skipped > 0) {
           showToast(
             `Đã thêm ${newTracks.length} file nhạc (bỏ qua ${skipped} tệp không phải âm thanh).`,
             'info'
@@ -745,11 +978,12 @@ export default function App() {
           err instanceof Error ? err.message : 'Không thể tải tệp âm thanh lên.',
           'error'
         );
+        throw err;
       } finally {
         setIsUploading(false);
       }
     },
-    [user, isPlaying, showToast]
+    [isPlaying, showToast, user]
   );
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -759,8 +993,242 @@ export default function App() {
     }
   };
 
+  const handleToggleOfflineTrack = useCallback(
+    async (track: Track) => {
+      if (track.isLocalOnly) return;
+
+      if (track.isCachedOffline) {
+        await deleteStoredTrack(track.id);
+        setTracks((prev) =>
+          prev.map((t) => {
+            if (t.id !== track.id) return t;
+            if (t.objectUrl.startsWith('blob:')) {
+              URL.revokeObjectURL(t.objectUrl);
+            }
+            return {
+              ...t,
+              isCachedOffline: false,
+              objectUrl: `/api/tracks/${encodeURIComponent(t.id)}/audio`,
+            };
+          })
+        );
+        showToast(`Đã gỡ "${track.title}" khỏi bộ nhớ ngoại tuyến.`);
+        return;
+      }
+
+      if (!isOnline) {
+        showToast('Cần kết nối mạng để tải bài hát về nghe ngoại tuyến.', 'error');
+        return;
+      }
+
+      setCachingTrackIds((prev) => {
+        const next = new Set(prev);
+        next.add(track.id);
+        return next;
+      });
+
+      try {
+        const blobUrl = await cacheSharedTrackForOffline(track, getAuthToken());
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.id === track.id
+              ? {
+                  ...t,
+                  isCachedOffline: true,
+                  objectUrl: blobUrl,
+                }
+              : t
+          )
+        );
+        showToast(`Đã lưu "${track.title}" để nghe ngoại tuyến.`);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Không thể lưu bài hát vào bộ nhớ máy.',
+          'error'
+        );
+      } finally {
+        setCachingTrackIds((prev) => {
+          const next = new Set(prev);
+          next.delete(track.id);
+          return next;
+        });
+      }
+    },
+    [isOnline, showToast]
+  );
+
+  const handleCacheAlbumOffline = useCallback(
+    async (album: Album) => {
+      if (!isOnline) {
+        showToast('Cần kết nối mạng để tải album về nghe ngoại tuyến.', 'error');
+        return;
+      }
+
+      const trackMap = new Map(tracksRef.current.map((t) => [t.id, t]));
+      const targets = album.tracks
+        .map((item) => trackMap.get(item.trackId))
+        .filter((t): t is Track => Boolean(t && !t.isCachedOffline));
+
+      if (targets.length === 0) {
+        showToast(`Tất cả bài hát trong "${album.title}" đã sẵn sàng ngoại tuyến.`);
+        return;
+      }
+
+      setIsCachingAlbumId(album.id);
+      let savedCount = 0;
+
+      try {
+        for (const target of targets) {
+          const blobUrl = await cacheSharedTrackForOffline(target, getAuthToken());
+          savedCount += 1;
+          setTracks((prev) =>
+            prev.map((t) =>
+              t.id === target.id
+                ? {
+                    ...t,
+                    isCachedOffline: true,
+                    objectUrl: blobUrl,
+                  }
+                : t
+            )
+          );
+        }
+        showToast(`Đã lưu ${savedCount} bài hát trong "${album.title}" để nghe ngoại tuyến.`);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : `Đã lưu ${savedCount}/${targets.length} bài hát trong album.`,
+          'error'
+        );
+      } finally {
+        setIsCachingAlbumId(null);
+      }
+    },
+    [isOnline, showToast]
+  );
+
+  const handleSyncLocalTracks = useCallback(async () => {
+    if (!isOnline) {
+      showToast('Vui lòng kết nối mạng để đồng bộ bài hát lên kho chung.', 'error');
+      return;
+    }
+
+    const localTracks = tracksRef.current.filter((t) => t.isLocalOnly);
+    if (localTracks.length === 0) return;
+
+    setIsSyncingLocalTracks(true);
+    try {
+      const uploadPayload: Array<{
+        oldId: string;
+        record: StoredTrackRecord;
+        file: File;
+      }> = [];
+
+      for (const localTrack of localTracks) {
+        const record = await getOfflineTrackRecord(localTrack.id);
+        if (!record) continue;
+        const ext = (record.format || 'mp3').toLowerCase();
+        const file = new File([record.fileBlob], `${record.title}.${ext}`, {
+          type: record.fileBlob.type || 'audio/mpeg',
+        });
+        uploadPayload.push({ oldId: localTrack.id, record, file });
+      }
+
+      if (uploadPayload.length === 0) {
+        showToast('Không tìm thấy tệp âm thanh cục bộ để đồng bộ.', 'error');
+        return;
+      }
+
+      const uploaded = await uploadTracksToDb(
+        uploadPayload.map(({ record, file }) => ({
+          file,
+          title: record.title,
+          artist: record.artist,
+          album: record.album,
+          duration: record.duration,
+          format: record.format,
+          coverDataUrl: record.coverDataUrl,
+        }))
+      );
+
+      const replacementMap = new Map<string, Track>();
+      const newCachedRecords: StoredTrackRecord[] = [];
+
+      for (let i = 0; i < uploadPayload.length; i += 1) {
+        const oldEntry = uploadPayload[i];
+        const serverTrack = uploaded[i];
+        if (!serverTrack) continue;
+
+        newCachedRecords.push({
+          ...oldEntry.record,
+          id: serverTrack.id,
+          isLocalOnly: false,
+          isOwner: serverTrack.isOwner ?? true,
+          uploaderName: serverTrack.uploaderName,
+        });
+
+        replacementMap.set(oldEntry.oldId, {
+          ...serverTrack,
+          isCachedOffline: true,
+          isLocalOnly: false,
+          objectUrl: URL.createObjectURL(oldEntry.record.fileBlob),
+        });
+      }
+
+      if (newCachedRecords.length > 0) {
+        await saveTrackRecords(newCachedRecords);
+      }
+      for (const { oldId } of uploadPayload) {
+        await deleteStoredTrack(oldId);
+      }
+
+      setTracks((prev) =>
+        prev.map((t) => {
+          const next = replacementMap.get(t.id);
+          if (!next) return t;
+          if (t.objectUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(t.objectUrl);
+          }
+          return next;
+        })
+      );
+
+      setCurrentTrackId((prev) => {
+        if (!prev) return prev;
+        const next = replacementMap.get(prev);
+        return next ? next.id : prev;
+      });
+
+      showToast(`Đã đồng bộ ${uploaded.length} bài hát lên kho nhạc chung.`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Không thể đồng bộ bài hát lên kho chung.',
+        'error'
+      );
+    } finally {
+      setIsSyncingLocalTracks(false);
+    }
+  }, [isOnline, showToast]);
+
   const handleRemoveTrack = useCallback(
-    (trackId: string) => {
+    async (trackId: string) => {
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (target?.isLocalOnly) {
+        await deleteStoredTrack(trackId);
+      } else {
+        try {
+          await deleteTrackFromDb(trackId);
+          await deleteStoredTrack(trackId);
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Không thể xóa bài hát khỏi kho chung.',
+            'error'
+          );
+          return;
+        }
+      }
+
       setTracks((prev) => {
         const idx = prev.findIndex((t) => t.id === trackId);
         if (idx === -1) return prev;
@@ -785,80 +1253,60 @@ export default function App() {
         return nextList;
       });
 
-      if (user) {
-        void deleteTrackFromDb(trackId).then(() => {
-          setAlbums((prev) =>
-            prev.map((alb) => ({
-              ...alb,
-              tracks: alb.tracks.filter((t) => t.trackId !== trackId),
-            }))
-          );
-        });
-      } else {
-        void deleteStoredTrack(trackId);
+      setAlbums((prev) =>
+        prev.map((alb) => ({
+          ...alb,
+          tracks: alb.tracks.filter((t) => t.trackId !== trackId),
+        }))
+      );
+      showToast(
+        target?.isLocalOnly
+          ? 'Đã xóa bài hát khỏi bộ nhớ thiết bị.'
+          : 'Đã xóa bài hát bạn đã đăng khỏi kho nhạc chung.'
+      );
+    },
+    [currentTrackId, isPlaying, showToast]
+  );
+
+  const handleReorderTrack = useCallback((fromIndex: number, toIndex: number) => {
+    setTracks((prev) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex >= prev.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
       }
-    },
-    [user, currentTrackId, isPlaying]
-  );
 
-  const handleReorderTrack = useCallback(
-    (fromIndex: number, toIndex: number) => {
-      setTracks((prev) => {
-        if (
-          fromIndex < 0 ||
-          toIndex < 0 ||
-          fromIndex >= prev.length ||
-          toIndex >= prev.length ||
-          fromIndex === toIndex
-        ) {
-          return prev;
-        }
-
-        const next = [...prev];
-        const [moved] = next.splice(fromIndex, 1);
-        next.splice(toIndex, 0, moved);
-
-        const updated = next.map((t, idx) => ({ ...t, order: idx }));
-        if (user) {
-          void reorderTracksInDb(updated.map((t) => t.id));
-        } else {
-          void updateTrackOrders(updated.map((t) => ({ id: t.id, order: t.order })));
-        }
-        return updated;
-      });
-    },
-    [user]
-  );
-
-  const handleClearAll = useCallback(() => {
-    revokeBlobUrls(tracksRef.current);
-    setTracks([]);
-    setCurrentTrackId(null);
-    setActiveAlbumId(null);
-    setIsPlaying(false);
-    setCurrentTime(0);
-    setDuration(0);
-    playedHistoryRef.current = [];
-
-    if (user) {
-      void clearTracksInDb().then(() => {
-        setAlbums((prev) => prev.map((alb) => ({ ...alb, tracks: [] })));
-      });
-    } else {
-      void clearAllStoredTracks();
-    }
-    showToast('Đã xóa toàn bộ danh sách phát.');
-  }, [user, showToast]);
+      const next = [...prev];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return next.map((t, idx) => ({ ...t, order: idx }));
+    });
+  }, []);
 
   // Album handlers
-  const handleOpenCreateAlbum = useCallback(() => {
-    if (!user) {
-      pendingCreateAlbumRef.current = true;
-      openAuthModal('login', 'Đăng nhập hoặc đăng ký tài khoản để tạo và lưu album vào database.');
-      return;
-    }
-    setIsCreateAlbumOpen(true);
-  }, [user, openAuthModal]);
+  const handleOpenCreateAlbum = useCallback(
+    (initialTrack?: Track) => {
+      const preselect = initialTrack ? [initialTrack.id] : [];
+      if (!user) {
+        pendingCreateAlbumRef.current = true;
+        pendingAlbumTrackIdRef.current = initialTrack?.id ?? null;
+        openAuthModal(
+          'login',
+          initialTrack
+            ? `Đăng nhập hoặc đăng ký để lưu "${initialTrack.title}" vào album riêng của bạn.`
+            : 'Đăng nhập hoặc đăng ký tài khoản để tạo và lưu album phát của riêng bạn.'
+        );
+        return;
+      }
+      setPreselectedAlbumTrackIds(preselect);
+      setIsCreateAlbumOpen(true);
+    },
+    [user, openAuthModal]
+  );
 
   const handleCreateAlbum = useCallback(
     async (payload: {
@@ -1028,6 +1476,15 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        pendingUploadItems.length > 0 ||
+        isAuthModalOpen ||
+        isCreateAlbumOpen ||
+        isShortcutOpen
+      ) {
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1080,7 +1537,17 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlayPause, handleNextTrack, handlePrevTrack, handleSeekBy, cycleRepeatMode]);
+  }, [
+    pendingUploadItems.length,
+    isAuthModalOpen,
+    isCreateAlbumOpen,
+    isShortcutOpen,
+    togglePlayPause,
+    handleNextTrack,
+    handlePrevTrack,
+    handleSeekBy,
+    cycleRepeatMode,
+  ]);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
@@ -1111,6 +1578,16 @@ export default function App() {
       void handleAudioFiles(e.dataTransfer.files);
     }
   };
+
+  const cachedTracksCount = useMemo(
+    () => tracks.filter((t) => t.isCachedOffline || t.objectUrl.startsWith('blob:')).length,
+    [tracks]
+  );
+
+  const localOnlyCount = useMemo(
+    () => tracks.filter((t) => t.isLocalOnly).length,
+    [tracks]
+  );
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const volumePct = isMuted ? 0 : volume * 100;
@@ -1148,6 +1625,22 @@ export default function App() {
         onPause={() => setIsPlaying(false)}
         onError={async () => {
           if (!currentTrack) return;
+
+          if (!currentTrack.objectUrl.startsWith('blob:')) {
+            const cachedRecord = await getOfflineTrackRecord(currentTrack.id);
+            if (cachedRecord) {
+              const offlineBlobUrl = URL.createObjectURL(cachedRecord.fileBlob);
+              setTracks((prev) =>
+                prev.map((t) =>
+                  t.id === currentTrack.id
+                    ? { ...t, isCachedOffline: true, objectUrl: offlineBlobUrl }
+                    : t
+                )
+              );
+              shouldAutoPlayRef.current = true;
+              return;
+            }
+          }
 
           // If streaming from /api/tracks/:id/audio failed (e.g. iframe blocked cookies), retry via Bearer fetch -> blob URL
           if (
@@ -1264,7 +1757,9 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton />
+
             {user ? (
               <div className="flex items-center gap-2.5">
                 <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-[#D1D5DB] whitespace-nowrap max-w-[140px] truncate">
@@ -1353,15 +1848,29 @@ export default function App() {
         id="top"
         className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 space-y-6"
       >
+        <OfflineIndicator isOnline={isOnline} cachedTracksCount={cachedTracksCount} />
+
         {/* Workspace Library, Search & Action Bar */}
         {(tracks.length > 0 || activeView === 'albums' || user !== null) && (
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-[#16181D] border border-white/[0.08] rounded-xl px-4 py-3">
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] font-mono-tabular shrink-0">
-              <span>{user ? `Thư viện của ${user.displayName}` : 'Chế độ khách'}</span>
+              <span>{isOnline ? 'Kho nhạc chung' : 'Kho nhạc ngoại tuyến'}</span>
               <span aria-hidden="true">·</span>
               <span>{tracks.length} bài hát</span>
-              <span aria-hidden="true">·</span>
-              <span>{albums.length} album</span>
+              {cachedTracksCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E5A93C]">{cachedTracksCount} bài offline</span>
+                </>
+              )}
+              {user && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {user.displayName} ({albums.length} album)
+                  </span>
+                </>
+              )}
             </div>
 
             {tracks.length > 0 && (
@@ -1498,10 +2007,26 @@ export default function App() {
             )}
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {isOnline && localOnlyCount > 0 && (
+                <button
+                  type="button"
+                  disabled={isSyncingLocalTracks}
+                  onClick={() => void handleSyncLocalTracks()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E5A93C] bg-[#E5A93C]/12 hover:bg-[#E5A93C]/20 border border-[#E5A93C]/35 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {isSyncingLocalTracks
+                    ? 'Đang đồng bộ...'
+                    : `Đồng bộ ${localOnlyCount} bài lên kho`}
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={handleOpenCreateAlbum}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] rounded-lg transition-colors whitespace-nowrap"
+                disabled={!isOnline}
+                onClick={() => handleOpenCreateAlbum()}
+                title={isOnline ? 'Tạo album mới' : 'Cần kết nối mạng để tạo album mới'}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-40 border border-white/[0.08] rounded-lg transition-colors whitespace-nowrap"
               >
                 <Disc3 className="w-3.5 h-3.5 text-[#E5A93C]" />
                 Tạo album
@@ -1514,7 +2039,11 @@ export default function App() {
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5" />
-                {isUploading ? 'Đang lưu nhạc...' : 'Tải nhạc lên'}
+                {isUploading
+                  ? 'Đang lưu nhạc...'
+                  : isOnline
+                  ? 'Tải nhạc lên'
+                  : 'Thêm nhạc offline'}
               </button>
             </div>
           </div>
@@ -1583,6 +2112,8 @@ export default function App() {
             albums={albums}
             libraryTracks={tracks}
             activeAlbumId={activeAlbumId}
+            isOnline={isOnline}
+            isCachingAlbumId={isCachingAlbumId}
             onOpenAuth={openAuthModal}
             onOpenCreateAlbum={handleOpenCreateAlbum}
             onPlayAlbum={handlePlayAlbum}
@@ -1590,6 +2121,7 @@ export default function App() {
             onAddTrackToAlbum={handleAddTrackToAlbum}
             onRemoveTrackFromAlbum={handleRemoveTrackFromAlbum}
             onDeleteAlbum={handleDeleteAlbum}
+            onCacheAlbumOffline={handleCacheAlbumOffline}
           />
         ) : tracks.length === 0 ? (
           /* Empty State: Editorial Split Hero & Interactive Upload Dropzone */
@@ -1597,14 +2129,14 @@ export default function App() {
             <div className="lg:col-span-7 flex flex-col justify-between bg-[#16181D] border border-white/[0.08] rounded-2xl p-7 sm:p-10 space-y-8">
               <div className="space-y-4">
                 <p className="text-xs font-medium text-[#E5A93C] tracking-wide">
-                  Phòng nghe nhạc cá nhân
+                  Kho nhạc chung &amp; album cá nhân
                 </p>
                 <h1 className="text-3xl sm:text-4xl lg:text-[42px] leading-[1.15] font-bold text-[#F4F4F5] font-display text-balance">
-                  Đăng file nhạc lên, tự động phát liên tục theo danh sách.
+                  Đăng bài hát lên kho chung, mọi người cùng nghe và lưu vào album riêng.
                 </h1>
                 <p className="text-base text-[#9CA3AF] leading-relaxed max-w-xl">
-                  Kéo thả hoặc chọn nhiều bản nhạc yêu thích từ thiết bị của bạn. Đăng nhập để lưu
-                  trữ toàn bộ bài hát, danh sách phát và album vào tài khoản cá nhân.
+                  Mỗi bài hát bạn tải lên sẽ được thêm vào kho nhạc của cả trang web để phát liên
+                  tục. Đăng nhập tài khoản để lưu các bài hát yêu thích vào album phát của riêng bạn.
                 </p>
               </div>
 
@@ -1951,13 +2483,15 @@ export default function App() {
                 activeAlbum={activeAlbum}
                 currentTrackId={currentTrackId}
                 isPlaying={isPlaying}
+                isOnline={isOnline}
+                cachingTrackIds={cachingTrackIds}
                 onSelectTrack={selectAndPlayTrack}
-                onRemoveTrack={handleRemoveTrack}
+                onRemoveTrack={(id) => void handleRemoveTrack(id)}
                 onReorderTrack={handleReorderTrack}
-                onClearAll={handleClearAll}
                 onOpenUpload={() => fileInputRef.current?.click()}
-                onAddTrackToAlbumClick={() => handleOpenCreateAlbum()}
+                onAddTrackToAlbumClick={(track) => handleOpenCreateAlbum(track)}
                 onQuickAddToAlbum={handleAddTrackToAlbum}
+                onToggleOfflineTrack={(track) => void handleToggleOfflineTrack(track)}
                 onExitAlbumFilter={() => setActiveAlbumId(null)}
                 searchQuery={searchQuery}
                 onSearchQueryChange={setSearchQuery}
@@ -1970,14 +2504,14 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-white/[0.06] mt-auto">
         <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-[#6B7280]">
-          <span>Sóng Nhạc · Trình phát nhạc danh sách liên tục &amp; album cá nhân</span>
+          <span>Sóng Nhạc · Kho nhạc chung trực tuyến &amp; album cá nhân</span>
           <div className="flex items-center gap-4">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               className="hover:text-[#D1D5DB] transition-colors whitespace-nowrap"
             >
-              Tải nhạc lên
+              Đăng nhạc lên kho
             </button>
             <button
               type="button"
@@ -2006,6 +2540,7 @@ export default function App() {
         onClose={() => {
           setIsAuthModalOpen(false);
           pendingCreateAlbumRef.current = false;
+          pendingAlbumTrackIdRef.current = null;
         }}
         onAuthenticated={handleAuthenticated}
       />
@@ -2013,8 +2548,20 @@ export default function App() {
       <CreateAlbumModal
         isOpen={isCreateAlbumOpen}
         libraryTracks={tracks}
-        onClose={() => setIsCreateAlbumOpen(false)}
+        initialSelectedTrackIds={preselectedAlbumTrackIds}
+        onClose={() => {
+          setIsCreateAlbumOpen(false);
+          setPreselectedAlbumTrackIds([]);
+        }}
         onCreateAlbum={handleCreateAlbum}
+      />
+
+      <UploadMetadataModal
+        isOpen={pendingUploadItems.length > 0}
+        items={pendingUploadItems}
+        isSubmitting={isUploading}
+        onCancel={handleCancelUploadModal}
+        onConfirm={handleConfirmUpload}
       />
     </div>
   );

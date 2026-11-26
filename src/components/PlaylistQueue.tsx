@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  CheckCircle2,
+  Download,
   FolderPlus,
   GripVertical,
+  Loader2,
   Music2,
   Plus,
   Search,
@@ -27,13 +30,15 @@ interface PlaylistQueueProps {
   activeAlbum: Album | null;
   currentTrackId: string | null;
   isPlaying: boolean;
+  isOnline: boolean;
+  cachingTrackIds: Set<string>;
   onSelectTrack: (trackId: string) => void;
   onRemoveTrack: (trackId: string) => void;
   onReorderTrack: (fromIndex: number, toIndex: number) => void;
-  onClearAll: () => void;
   onOpenUpload: () => void;
   onAddTrackToAlbumClick: (track: Track) => void;
   onQuickAddToAlbum: (albumId: string, track: Track) => Promise<void>;
+  onToggleOfflineTrack: (track: Track) => void;
   onExitAlbumFilter: () => void;
   searchQuery?: string;
   onSearchQueryChange?: (query: string) => void;
@@ -45,19 +50,20 @@ export function PlaylistQueue({
   activeAlbum,
   currentTrackId,
   isPlaying,
+  isOnline,
+  cachingTrackIds,
   onSelectTrack,
   onRemoveTrack,
   onReorderTrack,
-  onClearAll,
   onOpenUpload,
   onAddTrackToAlbumClick,
   onQuickAddToAlbum,
+  onToggleOfflineTrack,
   onExitAlbumFilter,
   searchQuery,
   onSearchQueryChange,
 }: PlaylistQueueProps) {
   const [localQuery, setLocalQuery] = useState('');
-  const [confirmClear, setConfirmClear] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [albumPickerTrackId, setAlbumPickerTrackId] = useState<string | null>(null);
@@ -77,6 +83,9 @@ export function PlaylistQueue({
     : tracks;
 
   const totalDuration = tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
+  const offlineCount = tracks.filter(
+    (t) => t.isCachedOffline || t.objectUrl.startsWith('blob:')
+  ).length;
 
   const handleDragStart = (e: DragEvent<HTMLDivElement>, index: number) => {
     if (normalizedQuery || activeAlbum) return;
@@ -124,9 +133,9 @@ export function PlaylistQueue({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-[#F4F4F5] font-display">
-              {activeAlbum ? `Album: ${activeAlbum.title}` : 'Danh sách phát liên tục'}
+              {activeAlbum ? `Album: ${activeAlbum.title}` : 'Kho nhạc chung của web'}
             </h2>
-            <div className="flex items-center gap-2 text-xs text-[#9CA3AF] mt-1 font-mono-tabular">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] mt-1 font-mono-tabular">
               {normalizedQuery ? (
                 <span className="text-[#E5A93C]">
                   Tìm thấy {filteredTracks.length} / {tracks.length} bài hát
@@ -136,6 +145,12 @@ export function PlaylistQueue({
               )}
               <span aria-hidden="true">·</span>
               <span>Tổng thời lượng {formatTime(totalDuration)}</span>
+              {offlineCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E5A93C]">{offlineCount} bài đã lưu offline</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -146,7 +161,7 @@ export function PlaylistQueue({
                 onClick={onExitAlbumFilter}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E5A93C] bg-[#E5A93C]/10 hover:bg-[#E5A93C]/20 border border-[#E5A93C]/30 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                Xem toàn bộ thư viện
+                Xem kho nhạc chung
               </button>
             )}
 
@@ -156,41 +171,8 @@ export function PlaylistQueue({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
             >
               <Plus className="w-3.5 h-3.5 text-[#E5A93C]" />
-              Thêm nhạc
+              {isOnline ? 'Đăng nhạc lên kho' : 'Thêm nhạc ngoại tuyến'}
             </button>
-
-            {!activeAlbum && tracks.length > 0 && !confirmClear && (
-              <button
-                type="button"
-                onClick={() => setConfirmClear(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#9CA3AF] hover:text-[#FCA5A5] hover:bg-[#DC2626]/10 border border-transparent hover:border-[#DC2626]/25 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Xóa tất cả
-              </button>
-            )}
-
-            {confirmClear && (
-              <div className="flex items-center gap-1.5 bg-[#1D2027] border border-[#DC2626]/40 rounded-lg p-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClearAll();
-                    setConfirmClear(false);
-                  }}
-                  className="px-2.5 py-1 text-xs font-medium text-white bg-[#DC2626] hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap"
-                >
-                  Xác nhận xóa
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="px-2.5 py-1 text-xs font-medium text-[#D1D5DB] hover:text-white rounded-md transition-colors whitespace-nowrap"
-                >
-                  Hủy
-                </button>
-              </div>
-            )}
           </div>
         </div>
 
@@ -245,6 +227,9 @@ export function PlaylistQueue({
             const isDragging = dragIndex === actualIndex;
             const isDropTarget = dragOverIndex === actualIndex && dragIndex !== actualIndex;
             const pickerOpen = albumPickerTrackId === track.id;
+            const isPlayableNow =
+              isOnline || Boolean(track.isCachedOffline) || track.objectUrl.startsWith('blob:');
+            const isCaching = cachingTrackIds.has(track.id);
 
             return (
               <div key={track.id} className="relative">
@@ -257,8 +242,8 @@ export function PlaylistQueue({
                   className={`group flex items-center gap-3 px-4 py-3 transition-colors ${
                     isCurrent ? 'bg-[#E5A93C]/[0.09]' : 'hover:bg-white/[0.04]'
                   } ${isDragging ? 'opacity-45' : ''} ${
-                    isDropTarget ? 'border-t-2 border-t-[#E5A93C]' : ''
-                  }`}
+                    !isPlayableNow ? 'opacity-55' : ''
+                  } ${isDropTarget ? 'border-t-2 border-t-[#E5A93C]' : ''}`}
                 >
                   {/* Drag grip */}
                   {!normalizedQuery && !activeAlbum && (
@@ -330,6 +315,30 @@ export function PlaylistQueue({
                       <span className="shrink-0 font-mono-tabular">
                         {formatFileSize(track.size)}
                       </span>
+                      {!activeAlbum && track.uploaderName && (
+                        <>
+                          <span aria-hidden="true" className="hidden sm:inline">·</span>
+                          <span className="truncate hidden sm:inline text-[#6B7280]">
+                            Đăng bởi {track.uploaderName}
+                          </span>
+                        </>
+                      )}
+                      {track.isLocalOnly ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="shrink-0 text-[#E5A93C]">Chưa đồng bộ lên kho</span>
+                        </>
+                      ) : track.isCachedOffline ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="shrink-0 text-[#E5A93C]">Đã lưu offline</span>
+                        </>
+                      ) : !isPlayableNow ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="shrink-0 text-[#FCA5A5]">Cần mạng để phát</span>
+                        </>
+                      ) : null}
                     </div>
                     {track.hasError && (
                       <div className="flex items-center gap-1 text-xs text-[#FCA5A5] mt-0.5">
@@ -344,23 +353,61 @@ export function PlaylistQueue({
                     {track.duration > 0 ? formatTime(track.duration) : '--:--'}
                   </span>
 
-                  {/* Row Actions (Add to album + Reorder + Delete) */}
+                  {/* Row Actions (Offline download + Save to personal album + Reorder + Owner-only Delete) */}
                   <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (albums.length === 0) {
-                          onAddTrackToAlbumClick(track);
-                        } else {
-                          setAlbumPickerTrackId(pickerOpen ? null : track.id);
+                    {!track.isLocalOnly && (
+                      <button
+                        type="button"
+                        disabled={isCaching || (!isOnline && !track.isCachedOffline)}
+                        onClick={() => onToggleOfflineTrack(track)}
+                        title={
+                          track.isCachedOffline
+                            ? 'Đã lưu nghe offline (nhấn để gỡ khỏi bộ nhớ máy)'
+                            : isOnline
+                            ? 'Lưu bài hát để nghe khi không có mạng'
+                            : 'Cần kết nối mạng để tải về'
                         }
-                      }}
-                      title="Thêm vào album"
-                      aria-label={`Thêm ${track.title} vào album`}
-                      className="w-8 h-8 inline-flex items-center justify-center rounded-md text-[#6B7280] hover:text-[#E5A93C] hover:bg-white/[0.06] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
-                    >
-                      <FolderPlus className="w-3.5 h-3.5" />
-                    </button>
+                        aria-label={
+                          track.isCachedOffline
+                            ? `Gỡ ${track.title} khỏi bộ nhớ ngoại tuyến`
+                            : `Tải ${track.title} để nghe ngoại tuyến`
+                        }
+                        className={`w-8 h-8 inline-flex items-center justify-center rounded-md transition-colors disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] ${
+                          track.isCachedOffline
+                            ? 'text-[#E5A93C] bg-[#E5A93C]/10 hover:bg-[#E5A93C]/20'
+                            : 'text-[#9CA3AF] hover:text-[#E5A93C] hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        {isCaching ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : track.isCachedOffline ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+
+                    {!track.isLocalOnly && (
+                      <button
+                        type="button"
+                        disabled={!isOnline}
+                        onClick={() => {
+                          if (albums.length === 0) {
+                            onAddTrackToAlbumClick(track);
+                          } else {
+                            setAlbumPickerTrackId(pickerOpen ? null : track.id);
+                          }
+                        }}
+                        title={
+                          isOnline ? 'Lưu vào album của bạn' : 'Cần mạng để cập nhật album'
+                        }
+                        aria-label={`Lưu ${track.title} vào album của bạn`}
+                        className="w-8 h-8 inline-flex items-center justify-center rounded-md text-[#9CA3AF] hover:text-[#E5A93C] hover:bg-white/[0.06] disabled:opacity-35 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
 
                     {!normalizedQuery && !activeAlbum && tracks.length > 1 && (
                       <>
@@ -384,11 +431,12 @@ export function PlaylistQueue({
                         </button>
                       </>
                     )}
-                    {!activeAlbum && (
+                    {!activeAlbum && track.isOwner && (
                       <button
                         type="button"
                         onClick={() => onRemoveTrack(track.id)}
-                        aria-label={`Xóa ${track.title} khỏi danh sách`}
+                        title="Xóa bài hát bạn đã đăng"
+                        aria-label={`Xóa ${track.title} khỏi kho nhạc`}
                         className="w-8 h-8 inline-flex items-center justify-center rounded-md text-[#6B7280] hover:text-[#FCA5A5] hover:bg-[#DC2626]/15 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -397,10 +445,10 @@ export function PlaylistQueue({
                   </div>
                 </div>
 
-                {/* Inline Album Picker Drawer */}
+                {/* Inline Personal Album Picker Drawer */}
                 {pickerOpen && albums.length > 0 && (
                   <div className="px-5 py-2.5 bg-[#111317] border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs text-[#9CA3AF]">Chọn album để thêm bài:</span>
+                    <span className="text-xs text-[#9CA3AF]">Lưu vào album của bạn:</span>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {albums.map((alb) => (
                         <button
@@ -415,6 +463,16 @@ export function PlaylistQueue({
                           + {alb.title}
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAlbumPickerTrackId(null);
+                          onAddTrackToAlbumClick(track);
+                        }}
+                        className="px-2.5 py-1 text-xs font-medium text-[#E5A93C] bg-[#E5A93C]/10 hover:bg-[#E5A93C]/20 border border-[#E5A93C]/30 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        + Tạo album mới
+                      </button>
                       <button
                         type="button"
                         onClick={() => setAlbumPickerTrackId(null)}

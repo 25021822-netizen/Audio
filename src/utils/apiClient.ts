@@ -80,7 +80,7 @@ export async function logoutAccount(): Promise<void> {
   }
 }
 
-export async function fetchUserTracks(): Promise<Track[]> {
+export async function fetchSharedTracks(): Promise<Track[]> {
   const data = await apiRequest<{ tracks: Track[] }>('/api/tracks');
   return data.tracks || [];
 }
@@ -95,6 +95,7 @@ interface SignedUploadPrepResponse {
     storagePath: string;
     signedUrl: string;
     token: string;
+    uploadReceipt: string;
   }>;
 }
 
@@ -157,6 +158,7 @@ export async function uploadTracksToDb(
           tracks: batch.map((item, idx) => ({
             id: prep.uploads[idx].id,
             storagePath: prep.uploads[idx].storagePath,
+            uploadReceipt: prep.uploads[idx].uploadReceipt,
             title: item.title,
             artist: item.artist,
             album: item.album,
@@ -199,21 +201,8 @@ export async function uploadTracksToDb(
   return allInserted;
 }
 
-export async function reorderTracksInDb(orderedIds: string[]): Promise<void> {
-  await apiRequest<{ ok: boolean }>('/api/tracks/reorder', {
-    method: 'PATCH',
-    body: JSON.stringify({ orderedIds }),
-  });
-}
-
 export async function deleteTrackFromDb(trackId: string): Promise<void> {
   await apiRequest<{ ok: boolean }>(`/api/tracks/${encodeURIComponent(trackId)}`, {
-    method: 'DELETE',
-  });
-}
-
-export async function clearTracksInDb(): Promise<void> {
-  await apiRequest<{ ok: boolean }>('/api/tracks', {
     method: 'DELETE',
   });
 }

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import { verifyUploadReceipt } from './crypto.ts';
 import { getStore, type StoredTrackInput } from './store.ts';
 
 export interface SafeUser {
@@ -34,8 +35,8 @@ const ALLOWED_AUDIO_EXTS = new Set([
   '.weba',
 ]);
 const SAFE_COVER_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_STORAGE_PATH_REGEX = /^(guest|[0-9a-f-]{36})\/[0-9a-f-]{36}\.[a-z0-9]+$/i;
 
-// Use OS temp dir lazily inside multer so module import never creates directories on read-only Vercel root
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -138,6 +139,40 @@ function extractAuthContext(req: AuthenticatedRequest): {
   return { token: null, source: null };
 }
 
+function hasValidCsrfHeader(req: Request): boolean {
+  return req.headers['x-requested-with'] === 'SongNhacClient';
+}
+
+async function optionalAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const { token, source } = extractAuthContext(req);
+  const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+
+  if (source === 'cookie' && isMutating && !hasValidCsrfHeader(req)) {
+    res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
+    return;
+  }
+
+  if (token && source) {
+    try {
+      const store = await getStore();
+      const user = await store.findUserBySessionToken(token);
+      if (user) {
+        req.user = user;
+        req.authSource = source;
+        req.sessionToken = token;
+      }
+    } catch {
+      // Allow public catalog reads if session lookup cannot complete
+    }
+  }
+
+  next();
+}
+
 async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -150,12 +185,9 @@ async function requireAuth(
   }
 
   const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
-  if (source === 'cookie' && isMutating) {
-    const requestedWith = req.headers['x-requested-with'];
-    if (requestedWith !== 'SongNhacClient') {
-      res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
-      return;
-    }
+  if (source === 'cookie' && isMutating && !hasValidCsrfHeader(req)) {
+    res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
+    return;
   }
 
   try {
@@ -300,7 +332,7 @@ export function createExpressApp(): express.Express {
   app.post('/api/auth/logout', async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { token, source } = extractAuthContext(req);
-      if (source === 'cookie' && req.headers['x-requested-with'] !== 'SongNhacClient') {
+      if (source === 'cookie' && !hasValidCsrfHeader(req)) {
         res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
         return;
       }
@@ -316,149 +348,179 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Tracks: List
-  app.get('/api/tracks', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  // Shared Web Music Catalog: List all tracks
+  app.get('/api/tracks', optionalAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const store = await getStore();
-      const tracks = await store.listTracks(req.user!.id);
+      const tracks = await store.listTracks(req.user?.id ?? null);
       res.json({ tracks });
     } catch {
-      res.status(500).json({ error: 'Không thể tải danh sách bài hát.' });
+      res.status(500).json({ error: 'Không thể tải kho nhạc chung.' });
     }
   });
 
-  // Tracks: Request direct signed upload URLs (bypasses Vercel 4.5MB limit for Supabase)
-  app.post('/api/tracks/upload-url', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const store = await getStore();
-      const body = req.body as { files?: unknown };
-      if (!Array.isArray(body.files) || body.files.length === 0) {
-        res.status(400).json({ error: 'Danh sách tệp không hợp lệ.' });
+  // Shared Web Music Catalog: Request direct signed upload URLs
+  app.post(
+    '/api/tracks/upload-url',
+    optionalAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!hasValidCsrfHeader(req)) {
+        res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
         return;
       }
 
-      const sanitized = body.files.slice(0, 30).map((raw) => {
-        const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-        const name = typeof item.fileName === 'string' ? item.fileName : '';
-        const ext = path.extname(name).toLowerCase();
-        return {
-          ext: ALLOWED_AUDIO_EXTS.has(ext) ? ext : '.mp3',
-        };
-      });
-
-      const targets = await store.createSignedUploadTargets(req.user!.id, sanitized);
-      if (!targets) {
-        res.json({ mode: 'proxy', uploads: [] });
-        return;
-      }
-
-      res.json({ mode: 'direct', uploads: targets });
-    } catch {
-      res.status(500).json({ error: 'Không thể khởi tạo phiên tải lên.' });
-    }
-  });
-
-  // Tracks: Finalize direct uploads into database
-  app.post('/api/tracks/complete', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const store = await getStore();
-      const body = req.body as { tracks?: unknown };
-      if (!Array.isArray(body.tracks) || body.tracks.length === 0) {
-        res.status(400).json({ error: 'Thiếu dữ liệu bài hát.' });
-        return;
-      }
-
-      const userId = req.user!.id;
-      const baseOrder = await store.getNextTrackOrder(userId);
-      const now = Date.now();
-
-      const items: StoredTrackInput[] = [];
-      body.tracks.slice(0, 30).forEach((raw, idx) => {
-        if (!raw || typeof raw !== 'object') return;
-        const item = raw as Record<string, unknown>;
-        const storagePath = typeof item.storagePath === 'string' ? item.storagePath : '';
-        // Enforce user-owned storage prefix
-        if (!storagePath.startsWith(`${userId}/`) || storagePath.includes('..')) {
+      try {
+        const store = await getStore();
+        const body = req.body as { files?: unknown };
+        if (!Array.isArray(body.files) || body.files.length === 0) {
+          res.status(400).json({ error: 'Danh sách tệp không hợp lệ.' });
           return;
         }
 
-        const id =
-          typeof item.id === 'string' && /^[0-9a-f-]{36}$/i.test(item.id)
-            ? item.id
-            : crypto.randomUUID();
-        const title =
-          typeof item.title === 'string' && item.title.trim()
-            ? item.title.trim().slice(0, 160)
-            : 'Bản nhạc';
-        const artist =
-          typeof item.artist === 'string' && item.artist.trim()
-            ? item.artist.trim().slice(0, 120)
-            : 'Nghệ sĩ chưa rõ';
-        const album =
-          typeof item.album === 'string' && item.album.trim()
-            ? item.album.trim().slice(0, 120)
-            : 'Tải lên tài khoản';
-        const duration =
-          typeof item.duration === 'number' && Number.isFinite(item.duration)
-            ? Math.max(0, item.duration)
-            : 0;
-        const size =
-          typeof item.size === 'number' && Number.isFinite(item.size)
-            ? Math.max(0, Math.round(item.size))
-            : 0;
-        const format =
-          typeof item.format === 'string' && item.format.trim()
-            ? item.format.trim().slice(0, 16)
-            : 'AUDIO';
-        const mimeType =
-          typeof item.mimeType === 'string' && item.mimeType.startsWith('audio/')
-            ? item.mimeType
-            : 'audio/mpeg';
+        const sanitized = body.files.slice(0, 30).map((raw) => {
+          const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          const name = typeof item.fileName === 'string' ? item.fileName : '';
+          const ext = path.extname(name).toLowerCase();
+          return {
+            ext: ALLOWED_AUDIO_EXTS.has(ext) ? ext : '.mp3',
+          };
+        });
 
-        let coverDataUrl: string | null = null;
-        if (
-          typeof item.coverDataUrl === 'string' &&
-          item.coverDataUrl.length <= 350000 &&
-          SAFE_COVER_DATA_URL_REGEX.test(item.coverDataUrl)
-        ) {
-          coverDataUrl = item.coverDataUrl;
+        const ownerKey = req.user?.id ?? 'guest';
+        const targets = await store.createSignedUploadTargets(ownerKey, sanitized);
+        if (!targets) {
+          res.json({ mode: 'proxy', uploads: [] });
+          return;
         }
 
-        items.push({
-          id,
-          userId,
-          title,
-          artist,
-          album,
-          duration,
-          size,
-          format,
-          mimeType,
-          tempFilePath: '',
-          fileName: storagePath,
-          coverDataUrl,
-          playOrder: baseOrder + idx,
-          createdAt: now + idx,
-        });
-      });
+        res.json({ mode: 'direct', uploads: targets });
+      } catch {
+        res.status(500).json({ error: 'Không thể khởi tạo phiên tải lên.' });
+      }
+    }
+  );
 
-      if (items.length === 0) {
-        res.status(400).json({ error: 'Dữ liệu bài hát không hợp lệ.' });
+  // Shared Web Music Catalog: Finalize direct uploads into database
+  app.post(
+    '/api/tracks/complete',
+    optionalAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!hasValidCsrfHeader(req)) {
+        res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
         return;
       }
 
-      const insertedTracks = await store.insertTracks(items);
-      res.status(201).json({ tracks: insertedTracks });
-    } catch {
-      res.status(500).json({ error: 'Không thể lưu thông tin bài hát.' });
-    }
-  });
+      try {
+        const store = await getStore();
+        const body = req.body as { tracks?: unknown };
+        if (!Array.isArray(body.tracks) || body.tracks.length === 0) {
+          res.status(400).json({ error: 'Thiếu dữ liệu bài hát.' });
+          return;
+        }
 
-  // Tracks: Multipart fallback upload (local SQLite mode or small files)
+        const userId = req.user?.id ?? null;
+        const ownerKey = userId ?? 'guest';
+        const uploaderName = req.user?.displayName ?? 'Thành viên khách';
+        const baseOrder = await store.getNextTrackOrder();
+        const now = Date.now();
+
+        const items: StoredTrackInput[] = [];
+        body.tracks.slice(0, 30).forEach((raw, idx) => {
+          if (!raw || typeof raw !== 'object') return;
+          const item = raw as Record<string, unknown>;
+          const id = typeof item.id === 'string' ? item.id : '';
+          const storagePath = typeof item.storagePath === 'string' ? item.storagePath : '';
+          const uploadReceipt = typeof item.uploadReceipt === 'string' ? item.uploadReceipt : '';
+
+          if (
+            !/^[0-9a-f-]{36}$/i.test(id) ||
+            !SAFE_STORAGE_PATH_REGEX.test(storagePath) ||
+            !storagePath.startsWith(`${ownerKey}/`) ||
+            !verifyUploadReceipt(id, storagePath, ownerKey, uploadReceipt)
+          ) {
+            return;
+          }
+
+          const title =
+            typeof item.title === 'string' && item.title.trim()
+              ? item.title.trim().slice(0, 160)
+              : 'Bản nhạc';
+          const artist =
+            typeof item.artist === 'string' && item.artist.trim()
+              ? item.artist.trim().slice(0, 120)
+              : 'Nghệ sĩ chưa rõ';
+          const album =
+            typeof item.album === 'string' && item.album.trim()
+              ? item.album.trim().slice(0, 120)
+              : 'Kho nhạc chung';
+          const duration =
+            typeof item.duration === 'number' && Number.isFinite(item.duration)
+              ? Math.max(0, item.duration)
+              : 0;
+          const size =
+            typeof item.size === 'number' && Number.isFinite(item.size)
+              ? Math.max(0, Math.round(item.size))
+              : 0;
+          const format =
+            typeof item.format === 'string' && item.format.trim()
+              ? item.format.trim().slice(0, 16)
+              : 'AUDIO';
+          const mimeType =
+            typeof item.mimeType === 'string' && item.mimeType.startsWith('audio/')
+              ? item.mimeType
+              : 'audio/mpeg';
+
+          let coverDataUrl: string | null = null;
+          if (
+            typeof item.coverDataUrl === 'string' &&
+            item.coverDataUrl.length <= 350000 &&
+            SAFE_COVER_DATA_URL_REGEX.test(item.coverDataUrl)
+          ) {
+            coverDataUrl = item.coverDataUrl;
+          }
+
+          items.push({
+            id,
+            userId,
+            uploaderName,
+            title,
+            artist,
+            album,
+            duration,
+            size,
+            format,
+            mimeType,
+            tempFilePath: '',
+            fileName: storagePath,
+            coverDataUrl,
+            playOrder: baseOrder + idx,
+            createdAt: now + idx,
+          });
+        });
+
+        if (items.length === 0) {
+          res.status(400).json({ error: 'Dữ liệu bài hát không hợp lệ.' });
+          return;
+        }
+
+        const insertedTracks = await store.insertTracks(items, userId);
+        res.status(201).json({ tracks: insertedTracks });
+      } catch {
+        res.status(500).json({ error: 'Không thể lưu thông tin bài hát.' });
+      }
+    }
+  );
+
+  // Shared Web Music Catalog: Multipart fallback upload (local SQLite mode)
   app.post(
     '/api/tracks',
-    requireAuth,
+    optionalAuth,
     (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      if (!hasValidCsrfHeader(req)) {
+        res.status(403).json({ error: 'Yêu cầu không hợp lệ.' });
+        return;
+      }
+
       upload.array('files', 30)(req, res, (err: unknown) => {
         if (err) {
           const message =
@@ -491,8 +553,9 @@ export function createExpressApp(): express.Express {
 
       try {
         const store = await getStore();
-        const userId = req.user!.id;
-        const baseOrder = await store.getNextTrackOrder(userId);
+        const userId = req.user?.id ?? null;
+        const uploaderName = req.user?.displayName ?? 'Thành viên khách';
+        const baseOrder = await store.getNextTrackOrder();
         const now = Date.now();
 
         const items: StoredTrackInput[] = uploadedFiles.map((file, idx) => {
@@ -509,7 +572,7 @@ export function createExpressApp(): express.Express {
           const album =
             typeof meta.album === 'string' && meta.album.trim()
               ? meta.album.trim().slice(0, 120)
-              : 'Tải lên tài khoản';
+              : 'Kho nhạc chung';
           const duration =
             typeof meta.duration === 'number' && Number.isFinite(meta.duration)
               ? Math.max(0, meta.duration)
@@ -532,6 +595,7 @@ export function createExpressApp(): express.Express {
           return {
             id: crypto.randomUUID(),
             userId,
+            uploaderName,
             title,
             artist,
             album,
@@ -547,7 +611,7 @@ export function createExpressApp(): express.Express {
           };
         });
 
-        const insertedTracks = await store.insertTracks(items);
+        const insertedTracks = await store.insertTracks(items, userId);
         res.status(201).json({ tracks: insertedTracks });
       } catch {
         for (const file of uploadedFiles) {
@@ -559,17 +623,17 @@ export function createExpressApp(): express.Express {
             }
           }
         }
-        res.status(500).json({ error: 'Không thể lưu bài hát vào cơ sở dữ liệu.' });
+        res.status(500).json({ error: 'Không thể lưu bài hát vào kho nhạc chung.' });
       }
     }
   );
 
-  // Tracks: Stream audio (redirects to signed CDN URL on Supabase, or streams local disk on SQLite)
-  app.get('/api/tracks/:id/audio', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  // Shared Web Music Catalog: Stream any track by ID
+  app.get('/api/tracks/:id/audio', async (req: Request, res: Response) => {
     try {
       const store = await getStore();
       const trackId = typeof req.params.id === 'string' ? req.params.id : '';
-      const info = await store.getTrackAudioInfo(trackId, req.user!.id);
+      const info = await store.getTrackAudioInfo(trackId);
       if (!info) {
         res.status(404).json({ error: 'Không tìm thấy bài hát.' });
         return;
@@ -617,7 +681,7 @@ export function createExpressApp(): express.Express {
           'Accept-Ranges': 'bytes',
           'Content-Length': chunkSize,
           'Content-Type': info.mimeType,
-          'Cache-Control': 'private, max-age=3600',
+          'Cache-Control': 'public, max-age=3600',
         });
         fs.createReadStream(filePath, { start, end }).pipe(res);
       } else {
@@ -625,7 +689,7 @@ export function createExpressApp(): express.Express {
           'Accept-Ranges': 'bytes',
           'Content-Length': totalSize,
           'Content-Type': info.mimeType,
-          'Cache-Control': 'private, max-age=3600',
+          'Cache-Control': 'public, max-age=3600',
         });
         fs.createReadStream(filePath).pipe(res);
       }
@@ -634,32 +698,18 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Tracks: Reorder playlist
-  app.patch('/api/tracks/reorder', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const store = await getStore();
-      const body = req.body as { orderedIds?: unknown };
-      if (!Array.isArray(body.orderedIds)) {
-        res.status(400).json({ error: 'Danh sách thứ tự không hợp lệ.' });
-        return;
-      }
-
-      const orderedIds = body.orderedIds.filter((id): id is string => typeof id === 'string');
-      await store.reorderTracks(req.user!.id, orderedIds);
-      res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Không thể cập nhật thứ tự phát.' });
-    }
-  });
-
-  // Tracks: Delete single track
+  // Tracks: Delete single track (only the original uploader can delete from shared catalog)
   app.delete('/api/tracks/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const store = await getStore();
       const trackId = typeof req.params.id === 'string' ? req.params.id : '';
-      const deleted = await store.deleteTrack(trackId, req.user!.id);
-      if (!deleted) {
+      const outcome = await store.deleteTrack(trackId, req.user!.id);
+      if (outcome === 'not_found') {
         res.status(404).json({ error: 'Không tìm thấy bài hát.' });
+        return;
+      }
+      if (outcome === 'forbidden') {
+        res.status(403).json({ error: 'Chỉ người đã đăng bài hát này mới có quyền xóa khỏi kho chung.' });
         return;
       }
       res.json({ ok: true });
@@ -668,18 +718,7 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Tracks: Clear all tracks
-  app.delete('/api/tracks', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const store = await getStore();
-      await store.clearTracks(req.user!.id);
-      res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Không thể xóa danh sách bài hát.' });
-    }
-  });
-
-  // Albums: List
+  // Personal Albums: Strictly scoped to req.user.id, can save ANY track from shared catalog
   app.get('/api/albums', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const store = await getStore();
@@ -690,7 +729,6 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Albums: Create
   app.post('/api/albums', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const store = await getStore();
@@ -714,7 +752,7 @@ export function createExpressApp(): express.Express {
         return;
       }
 
-      const initialTracks = Array.isArray(body.tracks)
+      const trackIds = Array.isArray(body.tracks)
         ? body.tracks
             .slice(0, 200)
             .map((raw) => {
@@ -722,24 +760,9 @@ export function createExpressApp(): express.Express {
               const item = raw as Record<string, unknown>;
               const trackId =
                 typeof item.trackId === 'string' ? item.trackId.trim().slice(0, 120) : '';
-              if (!trackId) return null;
-              return {
-                trackId,
-                title:
-                  typeof item.title === 'string' ? item.title.trim().slice(0, 160) : 'Bản nhạc',
-                artist:
-                  typeof item.artist === 'string'
-                    ? item.artist.trim().slice(0, 120)
-                    : 'Nghệ sĩ chưa rõ',
-                duration:
-                  typeof item.duration === 'number' && Number.isFinite(item.duration)
-                    ? Math.max(0, item.duration)
-                    : 0,
-                format:
-                  typeof item.format === 'string' ? item.format.trim().slice(0, 20) : 'AUDIO',
-              };
+              return trackId || null;
             })
-            .filter((x): x is NonNullable<typeof x> => x !== null)
+            .filter((x): x is string => Boolean(x))
         : [];
 
       const created = await store.createAlbum({
@@ -749,7 +772,7 @@ export function createExpressApp(): express.Express {
         description,
         coverIndex,
         createdAt: Date.now(),
-        tracks: initialTracks,
+        trackIds,
       });
 
       res.status(201).json({ album: created });
@@ -758,7 +781,6 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Albums: Delete
   app.delete('/api/albums/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const store = await getStore();
@@ -774,7 +796,6 @@ export function createExpressApp(): express.Express {
     }
   });
 
-  // Albums: Add track
   app.post(
     '/api/albums/:id/tracks',
     requireAuth,
@@ -793,14 +814,6 @@ export function createExpressApp(): express.Express {
           albumId,
           userId: req.user!.id,
           trackId,
-          title: typeof body.title === 'string' ? body.title.trim().slice(0, 160) : 'Bản nhạc',
-          artist:
-            typeof body.artist === 'string' ? body.artist.trim().slice(0, 120) : 'Nghệ sĩ chưa rõ',
-          duration:
-            typeof body.duration === 'number' && Number.isFinite(body.duration)
-              ? Math.max(0, body.duration)
-              : 0,
-          format: typeof body.format === 'string' ? body.format.trim().slice(0, 20) : 'AUDIO',
         });
 
         if (result.status === 'ok') {
@@ -811,14 +824,13 @@ export function createExpressApp(): express.Express {
           res.status(409).json({ error: 'Bài hát này đã có trong album.' });
           return;
         }
-        res.status(404).json({ error: 'Không tìm thấy album.' });
+        res.status(404).json({ error: 'Không tìm thấy album hoặc bài hát.' });
       } catch {
         res.status(500).json({ error: 'Không thể thêm bài hát vào album.' });
       }
     }
   );
 
-  // Albums: Remove track
   app.delete(
     '/api/albums/:id/tracks/:trackId',
     requireAuth,

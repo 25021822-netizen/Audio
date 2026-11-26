@@ -2,7 +2,10 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   Disc3,
+  Download,
+  Loader2,
   LogIn,
   Play,
   Plus,
@@ -19,6 +22,8 @@ interface AlbumSectionProps {
   albums: Album[];
   libraryTracks: Track[];
   activeAlbumId: string | null;
+  isOnline: boolean;
+  isCachingAlbumId: string | null;
   onOpenAuth: (mode: 'login' | 'register', message?: string) => void;
   onOpenCreateAlbum: () => void;
   onPlayAlbum: (album: Album) => void;
@@ -26,6 +31,7 @@ interface AlbumSectionProps {
   onAddTrackToAlbum: (albumId: string, track: Track) => Promise<void>;
   onRemoveTrackFromAlbum: (albumId: string, trackId: string) => Promise<void>;
   onDeleteAlbum: (albumId: string) => Promise<void>;
+  onCacheAlbumOffline: (album: Album) => Promise<void>;
 }
 
 export function AlbumSection({
@@ -33,6 +39,8 @@ export function AlbumSection({
   albums,
   libraryTracks,
   activeAlbumId,
+  isOnline,
+  isCachingAlbumId,
   onOpenAuth,
   onOpenCreateAlbum,
   onPlayAlbum,
@@ -40,6 +48,7 @@ export function AlbumSection({
   onAddTrackToAlbum,
   onRemoveTrackFromAlbum,
   onDeleteAlbum,
+  onCacheAlbumOffline,
 }: AlbumSectionProps) {
   const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -104,6 +113,15 @@ export function AlbumSection({
       : selectedAlbum.tracks;
 
     const totalDuration = selectedAlbum.tracks.reduce((acc, t) => acc + (t.duration || 0), 0);
+    const libraryMap = new Map(libraryTracks.map((t) => [t.id, t]));
+    const uncachedInAlbum = selectedAlbum.tracks.filter((item) => {
+      const lib = libraryMap.get(item.trackId);
+      return lib && !lib.isCachedOffline;
+    }).length;
+    const allCachedInAlbum =
+      selectedAlbum.tracks.length > 0 &&
+      selectedAlbum.tracks.every((item) => Boolean(libraryMap.get(item.trackId)?.isCachedOffline));
+    const isCachingThisAlbum = isCachingAlbumId === selectedAlbum.id;
 
     return (
       <section
@@ -159,10 +177,46 @@ export function AlbumSection({
                 Phát album
               </button>
 
+              {selectedAlbum.tracks.length > 0 && (
+                <button
+                  type="button"
+                  disabled={
+                    isCachingThisAlbum ||
+                    allCachedInAlbum ||
+                    !isOnline ||
+                    uncachedInAlbum === 0
+                  }
+                  onClick={() => void onCacheAlbumOffline(selectedAlbum)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium rounded-lg border transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    allCachedInAlbum
+                      ? 'text-[#E5A93C] bg-[#E5A93C]/12 border-[#E5A93C]/35'
+                      : 'text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.1] border-white/[0.08]'
+                  }`}
+                >
+                  {isCachingThisAlbum ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-[#E5A93C]" />
+                      Đang lưu offline...
+                    </>
+                  ) : allCachedInAlbum ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-[#E5A93C]" />
+                      Đã lưu offline
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4 text-[#E5A93C]" />
+                      Lưu album offline ({uncachedInAlbum})
+                    </>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
+                disabled={!isOnline}
                 onClick={() => setShowAddPicker((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] rounded-lg transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium text-[#F4F4F5] bg-white/[0.06] hover:bg-white/[0.1] disabled:opacity-40 border border-white/[0.08] rounded-lg transition-colors whitespace-nowrap"
               >
                 <Plus className="w-4 h-4 text-[#E5A93C]" />
                 Thêm bài từ thư viện
@@ -278,7 +332,13 @@ export function AlbumSection({
             </div>
           ) : (
             filteredAlbumTracks.map((item, idx) => {
-              const localAvailable = libraryTracks.some((t) => t.id === item.trackId);
+              const matchedTrack = libraryMap.get(item.trackId);
+              const localAvailable = Boolean(
+                matchedTrack &&
+                  (isOnline ||
+                    matchedTrack.isCachedOffline ||
+                    matchedTrack.objectUrl.startsWith('blob:'))
+              );
               return (
                 <div
                   key={item.id}
@@ -299,15 +359,20 @@ export function AlbumSection({
                         <span className="truncate">{item.artist}</span>
                         <span aria-hidden="true">·</span>
                         <span>{item.format}</span>
-                        {!localAvailable && (
+                        {matchedTrack?.isCachedOffline ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#E5A93C]">Đã lưu offline</span>
+                          </>
+                        ) : !localAvailable ? (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="inline-flex items-center gap-1 text-[#FBBF24]">
                               <AlertTriangle className="w-3 h-3" />
-                              Chưa có file trên trình duyệt này
+                              {isOnline ? 'Chưa có file trên kho' : 'Chưa tải để nghe offline'}
                             </span>
                           </>
-                        )}
+                        ) : null}
                       </div>
                     </div>
                   </button>
@@ -318,9 +383,11 @@ export function AlbumSection({
 
                   <button
                     type="button"
+                    disabled={!isOnline}
                     onClick={() => void onRemoveTrackFromAlbum(selectedAlbum.id, item.trackId)}
+                    title={isOnline ? `Xóa ${item.title} khỏi album` : 'Cần mạng để sửa album'}
                     aria-label={`Xóa ${item.title} khỏi album`}
-                    className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#6B7280] hover:text-[#FCA5A5] hover:bg-[#DC2626]/15 transition-colors shrink-0"
+                    className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#6B7280] hover:text-[#FCA5A5] hover:bg-[#DC2626]/15 disabled:opacity-35 transition-colors shrink-0"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -360,8 +427,10 @@ export function AlbumSection({
 
           <button
             type="button"
+            disabled={!isOnline}
             onClick={onOpenCreateAlbum}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            title={isOnline ? 'Tạo album mới' : 'Cần kết nối mạng để tạo album mới'}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             Tạo album mới
@@ -404,8 +473,9 @@ export function AlbumSection({
           </div>
           <button
             type="button"
+            disabled={!isOnline}
             onClick={onOpenCreateAlbum}
-            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] rounded-lg transition-colors"
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] disabled:opacity-45 rounded-lg transition-colors"
           >
             <Plus className="w-4 h-4" />
             Tạo album đầu tiên
@@ -500,9 +570,11 @@ export function AlbumSection({
                   ) : (
                     <button
                       type="button"
+                      disabled={!isOnline}
                       onClick={() => setConfirmDeleteId(album.id)}
+                      title={isOnline ? `Xóa album ${album.title}` : 'Cần kết nối mạng để xóa album'}
                       aria-label={`Xóa album ${album.title}`}
-                      className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#6B7280] hover:text-[#FCA5A5] hover:bg-[#DC2626]/15 transition-colors"
+                      className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#6B7280] hover:text-[#FCA5A5] hover:bg-[#DC2626]/15 disabled:opacity-35 transition-colors"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
