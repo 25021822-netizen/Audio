@@ -309,3 +309,23 @@ export function formatFileSize(bytes: number): string {
   }
   return `${mb.toFixed(1)} MB`;
 }
+
+export function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function matchesTrackSearch(
+  track: { title: string; artist: string; album?: string; format?: string },
+  normalizedQuery: string
+): boolean {
+  if (!normalizedQuery) return true;
+  const haystacks = [track.title, track.artist, track.album || '', track.format || ''];
+  return haystacks.some((field) => normalizeSearchText(field).includes(normalizedQuery));
+}
+

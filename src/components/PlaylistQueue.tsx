@@ -13,7 +13,12 @@ import {
   X,
 } from 'lucide-react';
 import { Album, Track } from '../types/music';
-import { formatFileSize, formatTime } from '../utils/audioMetadata';
+import {
+  formatFileSize,
+  formatTime,
+  matchesTrackSearch,
+  normalizeSearchText,
+} from '../utils/audioMetadata';
 import { CoverArtwork } from './CoverArtwork';
 
 interface PlaylistQueueProps {
@@ -30,6 +35,8 @@ interface PlaylistQueueProps {
   onAddTrackToAlbumClick: (track: Track) => void;
   onQuickAddToAlbum: (albumId: string, track: Track) => Promise<void>;
   onExitAlbumFilter: () => void;
+  searchQuery?: string;
+  onSearchQueryChange?: (query: string) => void;
 }
 
 export function PlaylistQueue({
@@ -46,21 +53,27 @@ export function PlaylistQueue({
   onAddTrackToAlbumClick,
   onQuickAddToAlbum,
   onExitAlbumFilter,
+  searchQuery,
+  onSearchQueryChange,
 }: PlaylistQueueProps) {
-  const [query, setQuery] = useState('');
+  const [localQuery, setLocalQuery] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [albumPickerTrackId, setAlbumPickerTrackId] = useState<string | null>(null);
 
-  const normalizedQuery = query.trim().toLowerCase();
+  const query = searchQuery !== undefined ? searchQuery : localQuery;
+  const setQuery = (next: string) => {
+    if (onSearchQueryChange) {
+      onSearchQueryChange(next);
+    } else {
+      setLocalQuery(next);
+    }
+  };
+
+  const normalizedQuery = normalizeSearchText(query);
   const filteredTracks = normalizedQuery
-    ? tracks.filter(
-        (t) =>
-          t.title.toLowerCase().includes(normalizedQuery) ||
-          t.artist.toLowerCase().includes(normalizedQuery) ||
-          t.album.toLowerCase().includes(normalizedQuery)
-      )
+    ? tracks.filter((t) => matchesTrackSearch(t, normalizedQuery))
     : tracks;
 
   const totalDuration = tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
@@ -114,7 +127,13 @@ export function PlaylistQueue({
               {activeAlbum ? `Album: ${activeAlbum.title}` : 'Danh sách phát liên tục'}
             </h2>
             <div className="flex items-center gap-2 text-xs text-[#9CA3AF] mt-1 font-mono-tabular">
-              <span>{tracks.length} bài hát</span>
+              {normalizedQuery ? (
+                <span className="text-[#E5A93C]">
+                  Tìm thấy {filteredTracks.length} / {tracks.length} bài hát
+                </span>
+              ) : (
+                <span>{tracks.length} bài hát</span>
+              )}
               <span aria-hidden="true">·</span>
               <span>Tổng thời lượng {formatTime(totalDuration)}</span>
             </div>
@@ -182,7 +201,7 @@ export function PlaylistQueue({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Tìm theo tên bài hát hoặc nghệ sĩ..."
+            placeholder="Tìm theo tên bài hát, nghệ sĩ, album hoặc định dạng (hỗ trợ không dấu)..."
             aria-label="Tìm bài hát trong danh sách phát"
             className="w-full bg-[#111317] text-sm text-[#F4F4F5] placeholder-[#6B7280] pl-10 pr-9 py-2.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C] transition-colors"
           />
@@ -209,6 +228,15 @@ export function PlaylistQueue({
                 ? `Không tìm thấy bài hát nào khớp với "${query}".`
                 : 'Danh sách phát đang trống. Hãy tải file nhạc lên để tự động phát.'}
             </p>
+            {normalizedQuery && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E5A93C] bg-[#E5A93C]/10 hover:bg-[#E5A93C]/20 border border-[#E5A93C]/30 rounded-lg transition-colors"
+              >
+                Xóa bộ lọc tìm kiếm
+              </button>
+            )}
           </div>
         ) : (
           filteredTracks.map((track) => {

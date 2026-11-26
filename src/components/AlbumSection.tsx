@@ -6,11 +6,13 @@ import {
   LogIn,
   Play,
   Plus,
+  Search,
   Trash2,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { Album, DEFAULT_COVERS, Track, UserAccount } from '../types/music';
-import { formatTime } from '../utils/audioMetadata';
+import { formatTime, matchesTrackSearch, normalizeSearchText } from '../utils/audioMetadata';
 
 interface AlbumSectionProps {
   user: UserAccount | null;
@@ -42,6 +44,9 @@ export function AlbumSection({
   const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showAddPicker, setShowAddPicker] = useState(false);
+  const [albumListQuery, setAlbumListQuery] = useState('');
+  const [detailTrackQuery, setDetailTrackQuery] = useState('');
+  const [addPickerQuery, setAddPickerQuery] = useState('');
 
   const selectedAlbum = albums.find((a) => a.id === selectedAlbumId) ?? null;
 
@@ -88,6 +93,16 @@ export function AlbumSection({
   if (selectedAlbum) {
     const albumTrackIds = new Set(selectedAlbum.tracks.map((t) => t.trackId));
     const availableToAdd = libraryTracks.filter((t) => !albumTrackIds.has(t.id));
+    const normalizedPickerQuery = normalizeSearchText(addPickerQuery);
+    const filteredAvailableToAdd = normalizedPickerQuery
+      ? availableToAdd.filter((t) => matchesTrackSearch(t, normalizedPickerQuery))
+      : availableToAdd;
+
+    const normalizedDetailQuery = normalizeSearchText(detailTrackQuery);
+    const filteredAlbumTracks = normalizedDetailQuery
+      ? selectedAlbum.tracks.filter((item) => matchesTrackSearch(item, normalizedDetailQuery))
+      : selectedAlbum.tracks;
+
     const totalDuration = selectedAlbum.tracks.reduce((acc, t) => acc + (t.duration || 0), 0);
 
     return (
@@ -101,6 +116,8 @@ export function AlbumSection({
             onClick={() => {
               setSelectedAlbumId(null);
               setShowAddPicker(false);
+              setDetailTrackQuery('');
+              setAddPickerQuery('');
             }}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9CA3AF] hover:text-[#F4F4F5] transition-colors"
           >
@@ -155,7 +172,7 @@ export function AlbumSection({
 
           {showAddPicker && (
             <div className="bg-[#111317] border border-white/[0.08] rounded-lg p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-[#D1D5DB]">
                   Chọn bài hát để thêm vào album này
                 </p>
@@ -167,14 +184,41 @@ export function AlbumSection({
                   Đóng
                 </button>
               </div>
+              {availableToAdd.length > 0 && (
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={addPickerQuery}
+                    onChange={(e) => setAddPickerQuery(e.target.value)}
+                    placeholder="Tìm nhanh bài hát trong thư viện..."
+                    aria-label="Tìm bài hát để thêm vào album"
+                    className="w-full bg-[#16181D] text-xs text-[#F4F4F5] placeholder-[#6B7280] pl-8 pr-8 py-2 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C]"
+                  />
+                  {addPickerQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setAddPickerQuery('')}
+                      aria-label="Xóa từ khóa tìm bài"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9CA3AF] hover:text-[#F4F4F5]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
               {availableToAdd.length === 0 ? (
                 <p className="text-xs text-[#6B7280]">
                   Tất cả bài hát trong thư viện hiện tại đều đã có trong album này (hoặc bạn chưa
                   tải file nhạc nào lên).
                 </p>
+              ) : filteredAvailableToAdd.length === 0 ? (
+                <p className="text-xs text-[#6B7280]">
+                  Không tìm thấy bài hát phù hợp với &quot;{addPickerQuery}&quot;.
+                </p>
               ) : (
                 <div className="max-h-44 overflow-y-auto studio-scroll divide-y divide-white/[0.05]">
-                  {availableToAdd.map((track) => (
+                  {filteredAvailableToAdd.map((track) => (
                     <div
                       key={track.id}
                       className="flex items-center justify-between gap-3 py-2 text-xs"
@@ -196,6 +240,30 @@ export function AlbumSection({
               )}
             </div>
           )}
+
+          {selectedAlbum.tracks.length > 0 && (
+            <div className="relative">
+              <Search className="w-4 h-4 text-[#9CA3AF] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={detailTrackQuery}
+                onChange={(e) => setDetailTrackQuery(e.target.value)}
+                placeholder="Tìm bài hát trong album này..."
+                aria-label="Tìm bài hát trong album"
+                className="w-full bg-[#111317] text-sm text-[#F4F4F5] placeholder-[#6B7280] pl-10 pr-9 py-2.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C] transition-colors"
+              />
+              {detailTrackQuery && (
+                <button
+                  type="button"
+                  onClick={() => setDetailTrackQuery('')}
+                  aria-label="Xóa từ khóa tìm bài hát trong album"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center rounded text-[#9CA3AF] hover:text-[#F4F4F5]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Album Tracklist */}
@@ -204,8 +272,12 @@ export function AlbumSection({
             <div className="py-12 px-6 text-center text-sm text-[#9CA3AF]">
               Album này chưa có bài hát nào. Nhấn &quot;Thêm bài từ thư viện&quot; để thêm nhạc.
             </div>
+          ) : filteredAlbumTracks.length === 0 ? (
+            <div className="py-12 px-6 text-center text-sm text-[#9CA3AF]">
+              Không tìm thấy bài hát nào khớp với &quot;{detailTrackQuery}&quot; trong album này.
+            </div>
           ) : (
-            selectedAlbum.tracks.map((item, idx) => {
+            filteredAlbumTracks.map((item, idx) => {
               const localAvailable = libraryTracks.some((t) => t.id === item.trackId);
               return (
                 <div
@@ -261,26 +333,64 @@ export function AlbumSection({
     );
   }
 
+  const normalizedAlbumQuery = normalizeSearchText(albumListQuery);
+  const filteredAlbums = normalizedAlbumQuery
+    ? albums.filter(
+        (alb) =>
+          normalizeSearchText(alb.title).includes(normalizedAlbumQuery) ||
+          normalizeSearchText(alb.description).includes(normalizedAlbumQuery) ||
+          alb.tracks.some((t) => matchesTrackSearch(t, normalizedAlbumQuery))
+      )
+    : albums;
+
   return (
     <section aria-label="Album cá nhân" className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-[#16181D] border border-white/[0.08] rounded-xl p-5">
-        <div>
-          <h2 className="text-lg font-semibold text-[#F4F4F5] font-display">
-            Album của {user.displayName}
-          </h2>
-          <p className="text-xs text-[#9CA3AF] mt-1 font-mono-tabular">
-            {albums.length} album đã lưu
-          </p>
+      <div className="bg-[#16181D] border border-white/[0.08] rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-semibold text-[#F4F4F5] font-display">
+              Album của {user.displayName}
+            </h2>
+            <p className="text-xs text-[#9CA3AF] mt-1 font-mono-tabular">
+              {normalizedAlbumQuery
+                ? `Tìm thấy ${filteredAlbums.length} / ${albums.length} album`
+                : `${albums.length} album đã lưu`}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenCreateAlbum}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            Tạo album mới
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenCreateAlbum}
-          className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-[#0E0F12] bg-[#E5A93C] hover:bg-[#F0B84D] rounded-lg transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          Tạo album mới
-        </button>
+        {albums.length > 0 && (
+          <div className="relative">
+            <Search className="w-4 h-4 text-[#9CA3AF] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={albumListQuery}
+              onChange={(e) => setAlbumListQuery(e.target.value)}
+              placeholder="Tìm album hoặc tên bài hát trong album..."
+              aria-label="Tìm album"
+              className="w-full bg-[#111317] text-sm text-[#F4F4F5] placeholder-[#6B7280] pl-10 pr-9 py-2.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C] transition-colors"
+            />
+            {albumListQuery && (
+              <button
+                type="button"
+                onClick={() => setAlbumListQuery('')}
+                aria-label="Xóa từ khóa tìm album"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center rounded text-[#9CA3AF] hover:text-[#F4F4F5]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {albums.length === 0 ? (
@@ -301,9 +411,23 @@ export function AlbumSection({
             Tạo album đầu tiên
           </button>
         </div>
+      ) : filteredAlbums.length === 0 ? (
+        <div className="bg-[#16181D] border border-white/[0.08] rounded-xl py-12 px-6 text-center space-y-3">
+          <Disc3 className="w-8 h-8 text-[#6B7280] mx-auto" />
+          <p className="text-sm text-[#9CA3AF]">
+            Không tìm thấy album nào khớp với &quot;{albumListQuery}&quot;.
+          </p>
+          <button
+            type="button"
+            onClick={() => setAlbumListQuery('')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E5A93C] bg-[#E5A93C]/10 hover:bg-[#E5A93C]/20 border border-[#E5A93C]/30 rounded-lg transition-colors"
+          >
+            Xem tất cả album
+          </button>
+        </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-          {albums.map((album) => {
+          {filteredAlbums.map((album) => {
             const totalDuration = album.tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
             const isActiveAlbum = activeAlbumId === album.id;
 

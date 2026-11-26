@@ -21,6 +21,7 @@ import {
   Repeat1,
   RotateCcw,
   RotateCw,
+  Search,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -65,7 +66,13 @@ import {
   reorderTracksInDb,
   uploadTracksToDb,
 } from './utils/apiClient';
-import { formatTime, isAudioFile, parseAudioFile } from './utils/audioMetadata';
+import {
+  formatTime,
+  isAudioFile,
+  matchesTrackSearch,
+  normalizeSearchText,
+  parseAudioFile,
+} from './utils/audioMetadata';
 import {
   clearAllStoredTracks,
   deleteStoredTrack,
@@ -132,8 +139,14 @@ export default function App() {
   const [isCreateAlbumOpen, setIsCreateAlbumOpen] = useState(false);
   const pendingCreateAlbumRef = useRef(false);
 
+  // Global song search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isSearchResultsOpen, setIsSearchResultsOpen] = useState(false);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
@@ -1056,6 +1069,10 @@ export default function App() {
         cycleRepeatMode();
       } else if (e.key.toLowerCase() === 'm') {
         setIsMuted((prev) => !prev);
+      } else if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        setIsSearchResultsOpen(true);
       } else if (e.key.toLowerCase() === 'u') {
         fileInputRef.current?.click();
       }
@@ -1064,6 +1081,29 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [togglePlayPause, handleNextTrack, handlePrevTrack, handleSeekBy, cycleRepeatMode]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(e.target as Node)
+      ) {
+        setIsSearchResultsOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, []);
+
+  const normalizedGlobalQuery = useMemo(
+    () => normalizeSearchText(searchQuery),
+    [searchQuery]
+  );
+
+  const globalSearchMatches = useMemo(() => {
+    if (!normalizedGlobalQuery) return [];
+    return tracks.filter((t) => matchesTrackSearch(t, normalizedGlobalQuery)).slice(0, 8);
+  }, [tracks, normalizedGlobalQuery]);
 
   const handleEmptyDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1313,10 +1353,10 @@ export default function App() {
         id="top"
         className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 space-y-6"
       >
-        {/* Workspace Database & Action Bar */}
+        {/* Workspace Library, Search & Action Bar */}
         {(tracks.length > 0 || activeView === 'albums' || user !== null) && (
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-[#16181D] border border-white/[0.08] rounded-xl px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] font-mono-tabular">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-[#16181D] border border-white/[0.08] rounded-xl px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] font-mono-tabular shrink-0">
               <span>{user ? `Thư viện của ${user.displayName}` : 'Chế độ khách'}</span>
               <span aria-hidden="true">·</span>
               <span>{tracks.length} bài hát</span>
@@ -1324,7 +1364,140 @@ export default function App() {
               <span>{albums.length} album</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
+            {tracks.length > 0 && (
+              <div ref={searchContainerRef} className="relative flex-1 lg:max-w-md">
+                <Search className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  value={searchQuery}
+                  onFocus={() => setIsSearchResultsOpen(true)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setIsSearchResultsOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      if (searchQuery) {
+                        setSearchQuery('');
+                      } else {
+                        setIsSearchResultsOpen(false);
+                        searchInputRef.current?.blur();
+                      }
+                    } else if (e.key === 'Enter' && globalSearchMatches.length > 0) {
+                      e.preventDefault();
+                      const first = globalSearchMatches[0];
+                      setActiveAlbumId(null);
+                      setActiveView('player');
+                      selectAndPlayTrack(first.id);
+                      setIsSearchResultsOpen(false);
+                    }
+                  }}
+                  placeholder="Tìm kiếm bài hát, nghệ sĩ, album... (/)"
+                  aria-label="Tìm kiếm nhanh bài hát trong toàn bộ thư viện"
+                  className="w-full bg-[#111317] text-xs sm:text-sm text-[#F4F4F5] placeholder-[#6B7280] pl-9 pr-8 py-2 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#E5A93C] transition-colors"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                    aria-label="Xóa từ khóa tìm kiếm"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center rounded text-[#9CA3AF] hover:text-[#F4F4F5]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {isSearchResultsOpen && normalizedGlobalQuery && (
+                  <div
+                    role="listbox"
+                    aria-label="Kết quả tìm kiếm bài hát"
+                    className="absolute left-0 right-0 top-full mt-2 z-40 bg-[#1A1D24] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden"
+                  >
+                    {globalSearchMatches.length === 0 ? (
+                      <div className="px-4 py-4 text-xs text-[#9CA3AF] text-center">
+                        Không tìm thấy bài hát nào khớp với &quot;{searchQuery}&quot;.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-white/[0.06] max-h-80 overflow-y-auto studio-scroll">
+                        {globalSearchMatches.map((track, idx) => {
+                          const isCurrent = track.id === currentTrackId;
+                          return (
+                            <button
+                              key={track.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveAlbumId(null);
+                                setActiveView('player');
+                                selectAndPlayTrack(track.id);
+                                setIsSearchResultsOpen(false);
+                              }}
+                              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-left transition-colors ${
+                                isCurrent ? 'bg-[#E5A93C]/12' : 'hover:bg-white/[0.05]'
+                              }`}
+                            >
+                              <div className="w-9 h-9 shrink-0">
+                                <CoverArtwork
+                                  src={track.coverDataUrl}
+                                  alt={`Ảnh bìa ${track.title}`}
+                                  fallbackIndex={idx}
+                                  size="sm"
+                                  isPlaying={isCurrent && isPlaying}
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`text-xs sm:text-sm font-medium truncate ${
+                                    isCurrent ? 'text-[#E5A93C]' : 'text-[#F4F4F5]'
+                                  }`}
+                                >
+                                  {track.title}
+                                </p>
+                                <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF] truncate">
+                                  <span className="truncate">{track.artist}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="shrink-0">{track.format}</span>
+                                  {track.duration > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-mono-tabular shrink-0">
+                                        {formatTime(track.duration)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <span className="text-xs font-medium text-[#E5A93C] shrink-0">
+                                {isCurrent && isPlaying ? 'Đang phát' : 'Phát ngay'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className="px-3.5 py-2 bg-[#121419] border-t border-white/[0.06] flex items-center justify-between text-[11px] text-[#9CA3AF]">
+                      <span>Enter để phát bài đầu tiên</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveAlbumId(null);
+                          setActiveView('playlist');
+                          setIsSearchResultsOpen(false);
+                        }}
+                        className="text-[#E5A93C] hover:underline font-medium"
+                      >
+                        Xem tất cả trong danh sách
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={handleOpenCreateAlbum}
@@ -1786,6 +1959,8 @@ export default function App() {
                 onAddTrackToAlbumClick={() => handleOpenCreateAlbum()}
                 onQuickAddToAlbum={handleAddTrackToAlbum}
                 onExitAlbumFilter={() => setActiveAlbumId(null)}
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
               />
             </div>
           </div>

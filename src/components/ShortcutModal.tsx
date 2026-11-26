@@ -14,6 +14,7 @@ const SHORTCUTS = [
   { key: 'S', desc: 'Bật / tắt chế độ phát ngẫu nhiên' },
   { key: 'R', desc: 'Đổi chế độ lặp (Toàn bộ / 1 bài / Tắt)' },
   { key: 'M', desc: 'Tắt tiếng hoặc bật lại âm thanh' },
+  { key: '/', desc: 'Tìm kiếm nhanh bài hát, nghệ sĩ' },
   { key: 'U', desc: 'Mở hộp thoại tải thêm file nhạc lên' },
 ];
 

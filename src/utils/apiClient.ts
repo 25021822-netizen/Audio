@@ -85,6 +85,19 @@ export async function fetchUserTracks(): Promise<Track[]> {
   return data.tracks || [];
 }
 
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const UPLOAD_BATCH_SIZE = 25;
+
+interface SignedUploadPrepResponse {
+  mode: 'direct' | 'proxy';
+  uploads: Array<{
+    id: string;
+    storagePath: string;
+    signedUrl: string;
+    token: string;
+  }>;
+}
+
 export async function uploadTracksToDb(
   items: Array<{
     file: File;
@@ -96,27 +109,94 @@ export async function uploadTracksToDb(
     coverDataUrl?: string;
   }>
 ): Promise<Track[]> {
-  const formData = new FormData();
-  const metadataPayload = items.map((item) => ({
-    title: item.title,
-    artist: item.artist,
-    album: item.album,
-    duration: item.duration,
-    format: item.format,
-    coverDataUrl: item.coverDataUrl,
-  }));
-
   for (const item of items) {
-    formData.append('files', item.file);
+    if (item.file.size > MAX_UPLOAD_BYTES) {
+      throw new Error(
+        `Tệp "${item.file.name}" vượt quá giới hạn 50 MB mỗi bài hát.`
+      );
+    }
   }
-  formData.append('metadata', JSON.stringify(metadataPayload));
 
-  const data = await apiRequest<{ tracks: Track[] }>('/api/tracks', {
-    method: 'POST',
-    body: formData,
-  });
+  const allInserted: Track[] = [];
 
-  return data.tracks || [];
+  for (let start = 0; start < items.length; start += UPLOAD_BATCH_SIZE) {
+    const batch = items.slice(start, start + UPLOAD_BATCH_SIZE);
+
+    const prep = await apiRequest<SignedUploadPrepResponse>('/api/tracks/upload-url', {
+      method: 'POST',
+      body: JSON.stringify({
+        files: batch.map((item) => ({
+          fileName: item.file.name,
+          mimeType: item.file.type,
+          size: item.file.size,
+        })),
+      }),
+    });
+
+    if (prep.mode === 'direct' && Array.isArray(prep.uploads) && prep.uploads.length === batch.length) {
+      await Promise.all(
+        batch.map(async (item, idx) => {
+          const target = prep.uploads[idx];
+          const uploadRes = await fetch(target.signedUrl, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': item.file.type || 'audio/mpeg',
+            },
+            body: item.file,
+          });
+
+          if (!uploadRes.ok) {
+            throw new Error(`Không thể tải tệp "${item.file.name}" lên kho lưu trữ.`);
+          }
+        })
+      );
+
+      const completed = await apiRequest<{ tracks: Track[] }>('/api/tracks/complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          tracks: batch.map((item, idx) => ({
+            id: prep.uploads[idx].id,
+            storagePath: prep.uploads[idx].storagePath,
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            duration: item.duration,
+            size: item.file.size,
+            format: item.format,
+            mimeType: item.file.type || 'audio/mpeg',
+            coverDataUrl: item.coverDataUrl,
+          })),
+        }),
+      });
+
+      allInserted.push(...(completed.tracks || []));
+      continue;
+    }
+
+    const formData = new FormData();
+    const metadataPayload = batch.map((item) => ({
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      duration: item.duration,
+      format: item.format,
+      coverDataUrl: item.coverDataUrl,
+    }));
+
+    for (const item of batch) {
+      formData.append('files', item.file);
+    }
+    formData.append('metadata', JSON.stringify(metadataPayload));
+
+    const data = await apiRequest<{ tracks: Track[] }>('/api/tracks', {
+      method: 'POST',
+      body: formData,
+    });
+
+    allInserted.push(...(data.tracks || []));
+  }
+
+  return allInserted;
 }
 
 export async function reorderTracksInDb(orderedIds: string[]): Promise<void> {

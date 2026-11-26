@@ -1,22 +1,15 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import {
-  createSession as createSqliteSession,
-  db as sqliteDb,
-  deleteSessionByToken as deleteSqliteSession,
-  deleteUploadFileSafely,
-  findUserBySessionToken as findSqliteUserByToken,
-  hashPassword,
-  hashSessionToken,
-  resolveSafeUploadPath,
-  verifyPassword,
-  type AlbumRow,
-  type AlbumTrackRow,
-  type SafeUser,
-  type TrackRow,
-  type UserRow,
-} from './db.ts';
+import path from 'node:path';
+import { hashPassword, hashSessionToken, verifyPassword } from './crypto.ts';
+
+export interface SafeUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: number;
+}
 
 export interface StoredTrackInput {
   id: string;
@@ -33,6 +26,13 @@ export interface StoredTrackInput {
   coverDataUrl: string | null;
   playOrder: number;
   createdAt: number;
+}
+
+export interface SignedUploadTarget {
+  id: string;
+  storagePath: string;
+  signedUrl: string;
+  token: string;
 }
 
 export interface ClientTrackDto {
@@ -69,7 +69,9 @@ export interface ClientAlbumDto {
 
 export interface DatabaseStore {
   readonly driver: 'supabase' | 'sqlite';
-  findUserByEmail(email: string): Promise<UserRow | null>;
+  findUserByEmail(
+    email: string
+  ): Promise<{ id: string; email: string; display_name: string; password_hash: string; created_at: number } | null>;
   createUser(input: {
     id: string;
     email: string;
@@ -84,6 +86,10 @@ export interface DatabaseStore {
 
   listTracks(userId: string): Promise<ClientTrackDto[]>;
   getNextTrackOrder(userId: string): Promise<number>;
+  createSignedUploadTargets(
+    userId: string,
+    files: Array<{ ext: string }>
+  ): Promise<SignedUploadTarget[] | null>;
   insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]>;
   getTrackAudioInfo(
     trackId: string,
@@ -129,33 +135,6 @@ export interface DatabaseStore {
 
 const SUPABASE_BUCKET = 'songnhac-audio';
 
-function mapTrackDto(row: {
-  id: string;
-  title: string;
-  artist: string;
-  album: string;
-  duration: number;
-  size: number;
-  format: string;
-  created_at: number;
-  play_order: number;
-  cover_data_url: string | null;
-}): ClientTrackDto {
-  return {
-    id: row.id,
-    title: row.title,
-    artist: row.artist,
-    album: row.album,
-    duration: Number(row.duration) || 0,
-    size: Number(row.size) || 0,
-    format: row.format,
-    addedAt: Number(row.created_at),
-    order: Number(row.play_order),
-    coverDataUrl: row.cover_data_url ?? undefined,
-    objectUrl: `/api/tracks/${encodeURIComponent(row.id)}/audio`,
-  };
-}
-
 class SupabaseStore implements DatabaseStore {
   readonly driver = 'supabase' as const;
   private readonly client: SupabaseClient;
@@ -179,7 +158,7 @@ class SupabaseStore implements DatabaseStore {
     this.bucketReady = true;
   }
 
-  async findUserByEmail(email: string): Promise<UserRow | null> {
+  async findUserByEmail(email: string) {
     const { data, error } = await this.client
       .from('users')
       .select('id, email, display_name, password_hash, created_at')
@@ -187,7 +166,7 @@ class SupabaseStore implements DatabaseStore {
       .maybeSingle();
 
     if (error) throw new Error(error.message);
-    return (data as UserRow | null) ?? null;
+    return data ?? null;
   }
 
   async createUser(input: {
@@ -287,14 +266,48 @@ class SupabaseStore implements DatabaseStore {
     const { data, error } = await this.client
       .from('tracks')
       .select(
-        'id, title, artist, album, duration, size, format, created_at, play_order, cover_data_url'
+        'id, title, artist, album, duration, size, format, file_name, created_at, play_order, cover_data_url'
       )
       .eq('user_id', userId)
       .order('play_order', { ascending: true })
       .order('created_at', { ascending: true });
 
     if (error) throw new Error(error.message);
-    return (data ?? []).map((r) => mapTrackDto(r as TrackRow));
+    const rows = data ?? [];
+    if (rows.length === 0) return [];
+
+    // Sign playback URLs in batch so audio streams directly from Supabase CDN (supports Range & >4.5MB files on Vercel)
+    const paths = rows
+      .map((r) => r.file_name as string)
+      .filter((p): p is string => Boolean(p));
+
+    const signedMap = new Map<string, string>();
+    if (paths.length > 0) {
+      const { data: signedList } = await this.client.storage
+        .from(SUPABASE_BUCKET)
+        .createSignedUrls(paths, 3600);
+      for (const item of signedList ?? []) {
+        if (item.path && item.signedUrl) {
+          signedMap.set(item.path, item.signedUrl);
+        }
+      }
+    }
+
+    return rows.map((row) => ({
+      id: row.id as string,
+      title: row.title as string,
+      artist: row.artist as string,
+      album: row.album as string,
+      duration: Number(row.duration) || 0,
+      size: Number(row.size) || 0,
+      format: row.format as string,
+      addedAt: Number(row.created_at),
+      order: Number(row.play_order),
+      coverDataUrl: (row.cover_data_url as string | null) ?? undefined,
+      objectUrl:
+        signedMap.get(row.file_name as string) ||
+        `/api/tracks/${encodeURIComponent(row.id as string)}/audio`,
+    }));
   }
 
   async getNextTrackOrder(userId: string): Promise<number> {
@@ -309,6 +322,35 @@ class SupabaseStore implements DatabaseStore {
     return data && typeof data.play_order === 'number' ? data.play_order + 1 : 0;
   }
 
+  async createSignedUploadTargets(
+    userId: string,
+    files: Array<{ ext: string }>
+  ): Promise<SignedUploadTarget[]> {
+    await this.ensureBucket();
+    const targets: SignedUploadTarget[] = [];
+
+    for (const file of files) {
+      const id = crypto.randomUUID();
+      const storagePath = `${userId}/${id}${file.ext}`;
+      const { data, error } = await this.client.storage
+        .from(SUPABASE_BUCKET)
+        .createSignedUploadUrl(storagePath);
+
+      if (error || !data) {
+        throw new Error(error?.message || 'Không thể tạo liên kết tải lên.');
+      }
+
+      targets.push({
+        id,
+        storagePath,
+        signedUrl: data.signedUrl,
+        token: data.token,
+      });
+    }
+
+    return targets;
+  }
+
   async insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]> {
     await this.ensureBucket();
     const uploadedStorageKeys: string[] = [];
@@ -316,19 +358,21 @@ class SupabaseStore implements DatabaseStore {
     try {
       const dbRows = [];
       for (const item of items) {
-        const storagePath = `${item.userId}/${item.fileName}`;
-        const fileBuffer = fs.readFileSync(item.tempFilePath);
-        const { error: uploadErr } = await this.client.storage
-          .from(SUPABASE_BUCKET)
-          .upload(storagePath, fileBuffer, {
-            contentType: item.mimeType || 'audio/mpeg',
-            upsert: false,
-          });
+        let storagePath = item.fileName;
 
-        if (uploadErr) {
-          throw new Error(uploadErr.message);
+        // If tempFilePath is provided (proxy upload mode), upload buffer to Storage here
+        if (item.tempFilePath) {
+          storagePath = `${item.userId}/${path.basename(item.fileName)}`;
+          const fileBuffer = fs.readFileSync(item.tempFilePath);
+          const { error: uploadErr } = await this.client.storage
+            .from(SUPABASE_BUCKET)
+            .upload(storagePath, fileBuffer, {
+              contentType: item.mimeType || 'audio/mpeg',
+              upsert: false,
+            });
+          if (uploadErr) throw new Error(uploadErr.message);
+          uploadedStorageKeys.push(storagePath);
         }
-        uploadedStorageKeys.push(storagePath);
 
         dbRows.push({
           id: item.id,
@@ -348,11 +392,34 @@ class SupabaseStore implements DatabaseStore {
       }
 
       const { error: insertErr } = await this.client.from('tracks').insert(dbRows);
-      if (insertErr) {
-        throw new Error(insertErr.message);
+      if (insertErr) throw new Error(insertErr.message);
+
+      const paths = dbRows.map((r) => r.file_name);
+      const signedMap = new Map<string, string>();
+      if (paths.length > 0) {
+        const { data: signedList } = await this.client.storage
+          .from(SUPABASE_BUCKET)
+          .createSignedUrls(paths, 3600);
+        for (const s of signedList ?? []) {
+          if (s.path && s.signedUrl) signedMap.set(s.path, s.signedUrl);
+        }
       }
 
-      return dbRows.map((row) => mapTrackDto(row));
+      return dbRows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        artist: row.artist,
+        album: row.album,
+        duration: Number(row.duration) || 0,
+        size: Number(row.size) || 0,
+        format: row.format,
+        addedAt: Number(row.created_at),
+        order: Number(row.play_order),
+        coverDataUrl: row.cover_data_url ?? undefined,
+        objectUrl:
+          signedMap.get(row.file_name) ||
+          `/api/tracks/${encodeURIComponent(row.id)}/audio`,
+      }));
     } catch (err) {
       if (uploadedStorageKeys.length > 0) {
         await this.client.storage.from(SUPABASE_BUCKET).remove(uploadedStorageKeys);
@@ -360,7 +427,13 @@ class SupabaseStore implements DatabaseStore {
       throw err;
     } finally {
       for (const item of items) {
-        deleteUploadFileSafely(item.fileName);
+        if (item.tempFilePath && fs.existsSync(item.tempFilePath)) {
+          try {
+            fs.unlinkSync(item.tempFilePath);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
       }
     }
   }
@@ -463,26 +536,27 @@ class SupabaseStore implements DatabaseStore {
 
     if (trackErr) throw new Error(trackErr.message);
 
-    const byAlbum = new Map<string, AlbumTrackRow[]>();
-    for (const row of (tracks ?? []) as AlbumTrackRow[]) {
-      const list = byAlbum.get(row.album_id) ?? [];
-      list.push(row);
-      byAlbum.set(row.album_id, list);
+    const byAlbum = new Map<string, Array<Record<string, unknown>>>();
+    for (const row of tracks ?? []) {
+      const albumId = row.album_id as string;
+      const list = byAlbum.get(albumId) ?? [];
+      list.push(row as Record<string, unknown>);
+      byAlbum.set(albumId, list);
     }
 
-    return ((albums ?? []) as AlbumRow[]).map((alb) => ({
-      id: alb.id,
-      title: alb.title,
-      description: alb.description,
+    return (albums ?? []).map((alb) => ({
+      id: alb.id as string,
+      title: alb.title as string,
+      description: alb.description as string,
       coverIndex: Number(alb.cover_index) || 0,
       createdAt: Number(alb.created_at),
-      tracks: (byAlbum.get(alb.id) ?? []).map((t) => ({
-        id: t.id,
-        trackId: t.track_id,
-        title: t.title,
-        artist: t.artist,
+      tracks: (byAlbum.get(alb.id as string) ?? []).map((t) => ({
+        id: t.id as string,
+        trackId: t.track_id as string,
+        title: t.title as string,
+        artist: t.artist as string,
         duration: Number(t.duration) || 0,
-        format: t.format,
+        format: t.format as string,
         position: Number(t.position) || 0,
         addedAt: Number(t.added_at),
       })),
@@ -623,368 +697,9 @@ class SupabaseStore implements DatabaseStore {
   }
 }
 
-class SqliteStore implements DatabaseStore {
-  readonly driver = 'sqlite' as const;
-
-  async findUserByEmail(email: string): Promise<UserRow | null> {
-    const row = sqliteDb
-      .prepare('SELECT id, email, display_name, password_hash, created_at FROM users WHERE email = ?')
-      .get(email) as UserRow | undefined;
-    return row ?? null;
-  }
-
-  async createUser(input: {
-    id: string;
-    email: string;
-    displayName: string;
-    password: string;
-    createdAt: number;
-  }): Promise<SafeUser> {
-    const passwordHash = hashPassword(input.password);
-    sqliteDb
-      .prepare(
-        'INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run(input.id, input.email, input.displayName, passwordHash, input.createdAt);
-
-    return {
-      id: input.id,
-      email: input.email,
-      displayName: input.displayName,
-      createdAt: input.createdAt,
-    };
-  }
-
-  async verifyUserLogin(email: string, password: string): Promise<SafeUser | null> {
-    const row = await this.findUserByEmail(email);
-    if (!row || !verifyPassword(password, row.password_hash)) return null;
-    return {
-      id: row.id,
-      email: row.email,
-      displayName: row.display_name,
-      createdAt: row.created_at,
-    };
-  }
-
-  async createSession(userId: string): Promise<{ token: string; expiresAt: number }> {
-    return createSqliteSession(userId);
-  }
-
-  async findUserBySessionToken(token: string): Promise<SafeUser | null> {
-    return findSqliteUserByToken(token);
-  }
-
-  async deleteSessionByToken(token: string): Promise<void> {
-    deleteSqliteSession(token);
-  }
-
-  async listTracks(userId: string): Promise<ClientTrackDto[]> {
-    const rows = sqliteDb
-      .prepare(
-        `SELECT id, user_id, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at
-         FROM tracks
-         WHERE user_id = ?
-         ORDER BY play_order ASC, created_at ASC`
-      )
-      .all(userId) as TrackRow[];
-
-    return rows.map((row) => mapTrackDto(row));
-  }
-
-  async getNextTrackOrder(userId: string): Promise<number> {
-    const row = sqliteDb
-      .prepare('SELECT COALESCE(MAX(play_order), -1) as maxOrder FROM tracks WHERE user_id = ?')
-      .get(userId) as { maxOrder: number };
-    return row.maxOrder + 1;
-  }
-
-  async insertTracks(items: StoredTrackInput[]): Promise<ClientTrackDto[]> {
-    const inserted: ClientTrackDto[] = [];
-    const tx = sqliteDb.transaction(() => {
-      const stmt = sqliteDb.prepare(
-        `INSERT INTO tracks
-         (id, user_id, title, artist, album, duration, size, format, mime_type, file_name, cover_data_url, play_order, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-
-      for (const item of items) {
-        stmt.run(
-          item.id,
-          item.userId,
-          item.title,
-          item.artist,
-          item.album,
-          item.duration,
-          item.size,
-          item.format,
-          item.mimeType,
-          item.fileName,
-          item.coverDataUrl,
-          item.playOrder,
-          item.createdAt
-        );
-        inserted.push({
-          id: item.id,
-          title: item.title,
-          artist: item.artist,
-          album: item.album,
-          duration: item.duration,
-          size: item.size,
-          format: item.format,
-          addedAt: item.createdAt,
-          order: item.playOrder,
-          coverDataUrl: item.coverDataUrl ?? undefined,
-          objectUrl: `/api/tracks/${encodeURIComponent(item.id)}/audio`,
-        });
-      }
-    });
-
-    tx();
-    return inserted;
-  }
-
-  async getTrackAudioInfo(
-    trackId: string,
-    userId: string
-  ): Promise<{ fileName: string; mimeType: string; size: number } | null> {
-    const row = sqliteDb
-      .prepare('SELECT file_name, mime_type, size FROM tracks WHERE id = ? AND user_id = ?')
-      .get(trackId, userId) as
-      | { file_name: string; mime_type: string; size: number }
-      | undefined;
-
-    if (!row) return null;
-    const safePath = resolveSafeUploadPath(row.file_name);
-    if (!safePath || !fs.existsSync(safePath)) return null;
-
-    return {
-      fileName: row.file_name,
-      mimeType: row.mime_type || 'audio/mpeg',
-      size: row.size,
-    };
-  }
-
-  async getSupabaseAudioSignedUrl(_fileName: string): Promise<string | null> {
-    return null;
-  }
-
-  async reorderTracks(userId: string, orderedIds: string[]): Promise<void> {
-    const tx = sqliteDb.transaction(() => {
-      const stmt = sqliteDb.prepare(
-        'UPDATE tracks SET play_order = ? WHERE id = ? AND user_id = ?'
-      );
-      orderedIds.forEach((id, idx) => {
-        stmt.run(idx, id, userId);
-      });
-    });
-    tx();
-  }
-
-  async deleteTrack(trackId: string, userId: string): Promise<boolean> {
-    const row = sqliteDb
-      .prepare('SELECT file_name FROM tracks WHERE id = ? AND user_id = ?')
-      .get(trackId, userId) as { file_name: string } | undefined;
-
-    if (!row) return false;
-
-    const tx = sqliteDb.transaction(() => {
-      sqliteDb
-        .prepare('DELETE FROM album_tracks WHERE track_id = ? AND user_id = ?')
-        .run(trackId, userId);
-      sqliteDb.prepare('DELETE FROM tracks WHERE id = ? AND user_id = ?').run(trackId, userId);
-    });
-    tx();
-
-    deleteUploadFileSafely(row.file_name);
-    return true;
-  }
-
-  async clearTracks(userId: string): Promise<void> {
-    const rows = sqliteDb
-      .prepare('SELECT file_name FROM tracks WHERE user_id = ?')
-      .all(userId) as Array<{ file_name: string }>;
-
-    const tx = sqliteDb.transaction(() => {
-      sqliteDb.prepare('DELETE FROM album_tracks WHERE user_id = ?').run(userId);
-      sqliteDb.prepare('DELETE FROM tracks WHERE user_id = ?').run(userId);
-    });
-    tx();
-
-    for (const row of rows) {
-      deleteUploadFileSafely(row.file_name);
-    }
-  }
-
-  async listAlbums(userId: string): Promise<ClientAlbumDto[]> {
-    const albums = sqliteDb
-      .prepare(
-        `SELECT id, user_id, title, description, cover_index, created_at
-         FROM albums
-         WHERE user_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(userId) as AlbumRow[];
-
-    const tracks = sqliteDb
-      .prepare(
-        `SELECT id, album_id, user_id, track_id, title, artist, duration, format, position, added_at
-         FROM album_tracks
-         WHERE user_id = ?
-         ORDER BY position ASC, added_at ASC`
-      )
-      .all(userId) as AlbumTrackRow[];
-
-    const tracksByAlbum = new Map<string, AlbumTrackRow[]>();
-    for (const row of tracks) {
-      const list = tracksByAlbum.get(row.album_id) ?? [];
-      list.push(row);
-      tracksByAlbum.set(row.album_id, list);
-    }
-
-    return albums.map((album) => ({
-      id: album.id,
-      title: album.title,
-      description: album.description,
-      coverIndex: album.cover_index,
-      createdAt: album.created_at,
-      tracks: (tracksByAlbum.get(album.id) ?? []).map((t) => ({
-        id: t.id,
-        trackId: t.track_id,
-        title: t.title,
-        artist: t.artist,
-        duration: t.duration,
-        format: t.format,
-        position: t.position,
-        addedAt: t.added_at,
-      })),
-    }));
-  }
-
-  async createAlbum(input: {
-    id: string;
-    userId: string;
-    title: string;
-    description: string;
-    coverIndex: number;
-    createdAt: number;
-    tracks: Array<{
-      trackId: string;
-      title: string;
-      artist: string;
-      duration: number;
-      format: string;
-    }>;
-  }): Promise<ClientAlbumDto | null> {
-    const tx = sqliteDb.transaction(() => {
-      sqliteDb
-        .prepare(
-          'INSERT INTO albums (id, user_id, title, description, cover_index, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-        )
-        .run(input.id, input.userId, input.title, input.description, input.coverIndex, input.createdAt);
-
-      const stmt = sqliteDb.prepare(
-        `INSERT OR IGNORE INTO album_tracks
-         (id, album_id, user_id, track_id, title, artist, duration, format, position, added_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-
-      input.tracks.forEach((t, idx) => {
-        stmt.run(
-          crypto.randomUUID(),
-          input.id,
-          input.userId,
-          t.trackId,
-          t.title,
-          t.artist,
-          t.duration,
-          t.format,
-          idx,
-          input.createdAt + idx
-        );
-      });
-    });
-
-    tx();
-    const albums = await this.listAlbums(input.userId);
-    return albums.find((a) => a.id === input.id) ?? null;
-  }
-
-  async deleteAlbum(albumId: string, userId: string): Promise<boolean> {
-    const result = sqliteDb
-      .prepare('DELETE FROM albums WHERE id = ? AND user_id = ?')
-      .run(albumId, userId);
-    return result.changes > 0;
-  }
-
-  async addTrackToAlbum(input: {
-    albumId: string;
-    userId: string;
-    trackId: string;
-    title: string;
-    artist: string;
-    duration: number;
-    format: string;
-  }): Promise<{ status: 'ok'; album: ClientAlbumDto } | { status: 'not_found' | 'conflict' }> {
-    const album = sqliteDb
-      .prepare('SELECT id FROM albums WHERE id = ? AND user_id = ?')
-      .get(input.albumId, input.userId) as { id: string } | undefined;
-
-    if (!album) return { status: 'not_found' };
-
-    const existing = sqliteDb
-      .prepare('SELECT id FROM album_tracks WHERE album_id = ? AND track_id = ?')
-      .get(input.albumId, input.trackId) as { id: string } | undefined;
-
-    if (existing) return { status: 'conflict' };
-
-    const maxPosRow = sqliteDb
-      .prepare('SELECT COALESCE(MAX(position), -1) as maxPos FROM album_tracks WHERE album_id = ?')
-      .get(input.albumId) as { maxPos: number };
-
-    sqliteDb
-      .prepare(
-        `INSERT INTO album_tracks
-         (id, album_id, user_id, track_id, title, artist, duration, format, position, added_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        crypto.randomUUID(),
-        input.albumId,
-        input.userId,
-        input.trackId,
-        input.title,
-        input.artist,
-        input.duration,
-        input.format,
-        maxPosRow.maxPos + 1,
-        Date.now()
-      );
-
-    const albums = await this.listAlbums(input.userId);
-    const updated = albums.find((a) => a.id === input.albumId);
-    if (!updated) return { status: 'not_found' };
-    return { status: 'ok', album: updated };
-  }
-
-  async removeTrackFromAlbum(
-    albumId: string,
-    trackId: string,
-    userId: string
-  ): Promise<ClientAlbumDto | null> {
-    const result = sqliteDb
-      .prepare('DELETE FROM album_tracks WHERE album_id = ? AND track_id = ? AND user_id = ?')
-      .run(albumId, trackId, userId);
-
-    if (result.changes === 0) return null;
-
-    const albums = await this.listAlbums(userId);
-    return albums.find((a) => a.id === albumId) ?? null;
-  }
-}
-
 let cachedStore: DatabaseStore | null = null;
 
-export function getStore(): DatabaseStore {
+export async function getStore(): Promise<DatabaseStore> {
   if (cachedStore) return cachedStore;
 
   const supabaseUrl = process.env.SUPABASE_URL?.trim();
@@ -998,10 +713,17 @@ export function getStore(): DatabaseStore {
         return cachedStore;
       }
     } catch {
-      // Invalid URL format -> fallback safely
+      // Invalid URL format
     }
   }
 
+  if (process.env.VERCEL === '1') {
+    throw new Error(
+      'Chưa cấu hình SUPABASE_URL và SUPABASE_SERVICE_ROLE_KEY trong Environment Variables của Vercel.'
+    );
+  }
+
+  const { SqliteStore } = await import('./sqliteStore.ts');
   cachedStore = new SqliteStore();
   return cachedStore;
 }
