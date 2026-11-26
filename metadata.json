@@ -1,0 +1,6 @@
+{
+  "name": "Sóng Nhạc",
+  "description": "Trình phát nhạc trực tuyến cho phép tải lên nhiều file âm thanh và tự động phát liên tục theo danh sách phát.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
