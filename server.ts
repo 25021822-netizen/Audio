@@ -30,15 +30,27 @@ async function startServer(): Promise<void> {
             next();
             return;
           }
-          const patched = result.code.replace(
-            'transport.connect(createHMRHandler(handleMessage));',
-            '/* HMR disabled */'
-          );
+          const patched = result.code
+            .replace('let isConnected = !invokeableTransport.connect;', 'let isConnected = true;')
+            .replace('await invokeableTransport.send(data);', 'return;')
+            .replace('return invokeableTransport.invoke(name, data);', 'return undefined;')
+            .replace('transport.connect(createHMRHandler(handleMessage));', '/* HMR disabled */');
           res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
           res.send(patched);
         } catch {
           next();
         }
+      });
+
+      app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.send(
+          `export default function registerDevSW() {\n` +
+            `  if ('serviceWorker' in navigator) {\n` +
+            `    navigator.serviceWorker.register('/dev-sw.js?dev-sw', { scope: '/', type: 'module' }).catch(() => {});\n` +
+            `  }\n` +
+            `}\n`
+        );
       });
     }
 
