@@ -80,6 +80,26 @@ export async function logoutAccount(): Promise<void> {
   }
 }
 
+export interface HealthStatusResponse {
+  driver: 'supabase' | 'sqlite';
+  ok: boolean;
+  tablesReady: boolean;
+  bucketReady: boolean;
+  message: string;
+}
+
+export async function fetchHealthStatus(): Promise<HealthStatusResponse> {
+  const response = await fetch('/api/health', { credentials: 'include' });
+  const payload = (await response.json().catch(() => ({}))) as Partial<HealthStatusResponse>;
+  return {
+    driver: payload.driver === 'sqlite' ? 'sqlite' : 'supabase',
+    ok: Boolean(payload.ok),
+    tablesReady: Boolean(payload.tablesReady),
+    bucketReady: Boolean(payload.bucketReady),
+    message: payload.message || 'Không thể kiểm tra trạng thái kết nối cơ sở dữ liệu.',
+  };
+}
+
 export async function fetchSharedTracks(): Promise<Track[]> {
   const data = await apiRequest<{ tracks: Track[] }>('/api/tracks');
   return data.tracks || [];
@@ -138,16 +158,29 @@ export async function uploadTracksToDb(
       await Promise.all(
         batch.map(async (item, idx) => {
           const target = prep.uploads[idx];
+          const uploadFormData = new FormData();
+          uploadFormData.append('cacheControl', '3600');
+          uploadFormData.append('', item.file);
+
           const uploadRes = await fetch(target.signedUrl, {
             method: 'PUT',
             headers: {
-              'Content-Type': item.file.type || 'audio/mpeg',
+              'x-upsert': 'false',
             },
-            body: item.file,
+            body: uploadFormData,
           });
 
           if (!uploadRes.ok) {
-            throw new Error(`Không thể tải tệp "${item.file.name}" lên kho lưu trữ.`);
+            const storageErr = (await uploadRes.json().catch(() => ({}))) as {
+              message?: string;
+              error?: string;
+            };
+            const detail = storageErr.message || storageErr.error;
+            throw new Error(
+              detail
+                ? `Lỗi tải tệp "${item.file.name}" lên Supabase Storage: ${detail}`
+                : `Không thể tải tệp "${item.file.name}" lên Supabase Storage (HTTP ${uploadRes.status}).`
+            );
           }
         })
       );

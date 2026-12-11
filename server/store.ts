@@ -8,6 +8,7 @@ import {
   signUploadReceipt,
   verifyPassword,
 } from './crypto.ts';
+import { resolveSupabaseConfig } from './supabaseConfig.ts';
 
 export interface SafeUser {
   id: string;
@@ -76,8 +77,17 @@ export interface ClientAlbumDto {
   }>;
 }
 
+export interface HealthCheckResult {
+  driver: 'supabase' | 'sqlite';
+  ok: boolean;
+  tablesReady: boolean;
+  bucketReady: boolean;
+  message: string;
+}
+
 export interface DatabaseStore {
   readonly driver: 'supabase' | 'sqlite';
+  checkHealth(): Promise<HealthCheckResult>;
   findUserByEmail(
     email: string
   ): Promise<{ id: string; email: string; display_name: string; password_hash: string; created_at: number } | null>;
@@ -130,28 +140,103 @@ export interface DatabaseStore {
 }
 
 const SUPABASE_BUCKET = 'songnhac-audio';
+const SUPABASE_REQUEST_TIMEOUT_MS = 10_000;
+
+async function supabaseFetchWithTimeout(
+  input: Parameters<typeof fetch>[0],
+  init?: Parameters<typeof fetch>[1]
+): Promise<Response> {
+  const timeoutSignal = AbortSignal.timeout(SUPABASE_REQUEST_TIMEOUT_MS);
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, timeoutSignal])
+    : timeoutSignal;
+  return fetch(input, { ...init, signal });
+}
 
 class SupabaseStore implements DatabaseStore {
   readonly driver = 'supabase' as const;
+  private readonly url: string;
+  private readonly serviceKey: string;
   private readonly client: SupabaseClient;
   private bucketReady = false;
 
   constructor(url: string, serviceKey: string) {
+    this.url = url;
+    this.serviceKey = serviceKey;
     this.client = createClient(url, serviceKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
+      },
+      global: {
+        fetch: supabaseFetchWithTimeout,
       },
     });
   }
 
   private async ensureBucket(): Promise<void> {
     if (this.bucketReady) return;
-    const { data } = await this.client.storage.getBucket(SUPABASE_BUCKET);
-    if (!data) {
-      await this.client.storage.createBucket(SUPABASE_BUCKET, { public: false });
+    const { data, error } = await this.client.storage.getBucket(SUPABASE_BUCKET);
+    if (!error && data) {
+      this.bucketReady = true;
+      return;
+    }
+
+    const msg = error?.message ?? '';
+    const isNotFound =
+      !error ||
+      /not found|does not exist|no such bucket/i.test(msg);
+
+    if (!isNotFound) {
+      throw new Error(msg || 'Không thể kiểm tra Supabase Storage bucket.');
+    }
+
+    const { error: createErr } = await this.client.storage.createBucket(SUPABASE_BUCKET, {
+      public: false,
+    });
+    if (createErr && !/already exists|duplicate/i.test(createErr.message)) {
+      throw new Error(createErr.message);
     }
     this.bucketReady = true;
+  }
+
+  async checkHealth(): Promise<HealthCheckResult> {
+    // Fast single-attempt probe (avoids 4x PostgREST retry delay when URL is unreachable)
+    const probeRes = await fetch(`${this.url}/rest/v1/`, {
+      headers: {
+        apikey: this.serviceKey,
+        Authorization: `Bearer ${this.serviceKey}`,
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (probeRes.status === 401 || probeRes.status === 403) {
+      throw new Error('Invalid API key');
+    }
+
+    const requiredTables = ['users', 'sessions', 'tracks', 'albums', 'album_tracks'] as const;
+    const checks = await Promise.all(
+      requiredTables.map(async (table) => {
+        const col = table === 'sessions' ? 'token_hash' : 'id';
+        const { error } = await this.client.from(table).select(col).limit(1);
+        return { table, error };
+      })
+    );
+
+    const firstTableErr = checks.find((c) => c.error)?.error;
+    if (firstTableErr) {
+      throw new Error(`${firstTableErr.message} ${firstTableErr.details ?? ''}`.trim());
+    }
+
+    await this.ensureBucket();
+
+    return {
+      driver: 'supabase',
+      ok: true,
+      tablesReady: true,
+      bucketReady: true,
+      message: 'Kết nối Supabase PostgreSQL & Storage hoạt động bình thường.',
+    };
   }
 
   async findUserByEmail(email: string) {
@@ -210,7 +295,12 @@ class SupabaseStore implements DatabaseStore {
     const now = Date.now();
     const expiresAt = now + 1000 * 60 * 60 * 24 * 14;
 
-    await this.client.from('sessions').delete().lt('expires_at', now);
+    const { error: cleanupErr } = await this.client
+      .from('sessions')
+      .delete()
+      .lt('expires_at', now);
+    if (cleanupErr) throw new Error(cleanupErr.message);
+
     const { error } = await this.client.from('sessions').insert({
       token_hash: tokenHash,
       user_id: userId,
@@ -227,21 +317,23 @@ class SupabaseStore implements DatabaseStore {
     const tokenHash = hashSessionToken(token);
     const now = Date.now();
 
-    const { data: sessionRow } = await this.client
+    const { data: sessionRow, error: sessionErr } = await this.client
       .from('sessions')
       .select('user_id, expires_at')
       .eq('token_hash', tokenHash)
       .gt('expires_at', now)
       .maybeSingle();
 
+    if (sessionErr) throw new Error(sessionErr.message);
     if (!sessionRow) return null;
 
-    const { data: userRow } = await this.client
+    const { data: userRow, error: userErr } = await this.client
       .from('users')
       .select('id, email, display_name, created_at')
       .eq('id', sessionRow.user_id)
       .maybeSingle();
 
+    if (userErr) throw new Error(userErr.message);
     if (!userRow) return null;
 
     return {
@@ -255,7 +347,8 @@ class SupabaseStore implements DatabaseStore {
   async deleteSessionByToken(token: string): Promise<void> {
     if (!token) return;
     const tokenHash = hashSessionToken(token);
-    await this.client.from('sessions').delete().eq('token_hash', tokenHash);
+    const { error } = await this.client.from('sessions').delete().eq('token_hash', tokenHash);
+    if (error) throw new Error(error.message);
   }
 
   async listTracks(viewerUserId: string | null): Promise<ClientTrackDto[]> {
@@ -306,13 +399,14 @@ class SupabaseStore implements DatabaseStore {
   }
 
   async getNextTrackOrder(): Promise<number> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('tracks')
       .select('play_order')
       .order('play_order', { ascending: false })
       .limit(1)
       .maybeSingle();
 
+    if (error) throw new Error(error.message);
     return data && typeof data.play_order === 'number' ? data.play_order + 1 : 0;
   }
 
@@ -442,12 +536,13 @@ class SupabaseStore implements DatabaseStore {
   async getTrackAudioInfo(
     trackId: string
   ): Promise<{ fileName: string; mimeType: string; size: number } | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('tracks')
       .select('file_name, mime_type, size')
       .eq('id', trackId)
       .maybeSingle();
 
+    if (error) throw new Error(error.message);
     if (!data) return null;
     return {
       fileName: data.file_name as string,
@@ -469,17 +564,28 @@ class SupabaseStore implements DatabaseStore {
     trackId: string,
     userId: string
   ): Promise<'deleted' | 'not_found' | 'forbidden'> {
-    const { data: row } = await this.client
+    const { data: row, error: fetchErr } = await this.client
       .from('tracks')
       .select('user_id, file_name')
       .eq('id', trackId)
       .maybeSingle();
 
+    if (fetchErr) throw new Error(fetchErr.message);
     if (!row) return 'not_found';
     if (row.user_id !== userId) return 'forbidden';
 
-    await this.client.from('album_tracks').delete().eq('track_id', trackId);
-    await this.client.from('tracks').delete().eq('id', trackId).eq('user_id', userId);
+    const { error: albumTrackErr } = await this.client
+      .from('album_tracks')
+      .delete()
+      .eq('track_id', trackId);
+    if (albumTrackErr) throw new Error(albumTrackErr.message);
+
+    const { error: deleteErr } = await this.client
+      .from('tracks')
+      .delete()
+      .eq('id', trackId)
+      .eq('user_id', userId);
+    if (deleteErr) throw new Error(deleteErr.message);
 
     if (typeof row.file_name === 'string') {
       await this.client.storage.from(SUPABASE_BUCKET).remove([row.file_name]);
@@ -553,10 +659,12 @@ class SupabaseStore implements DatabaseStore {
 
     if (input.trackIds.length > 0) {
       const uniqueIds = Array.from(new Set(input.trackIds)).slice(0, 200);
-      const { data: sharedTracks } = await this.client
+      const { data: sharedTracks, error: tracksErr } = await this.client
         .from('tracks')
         .select('id, title, artist, duration, format')
         .in('id', uniqueIds);
+
+      if (tracksErr) throw new Error(tracksErr.message);
 
       const trackMap = new Map(
         (sharedTracks ?? []).map((t) => [t.id as string, t])
@@ -582,9 +690,10 @@ class SupabaseStore implements DatabaseStore {
         .filter((r): r is NonNullable<typeof r> => r !== null);
 
       if (rows.length > 0) {
-        await this.client
+        const { error: upsertErr } = await this.client
           .from('album_tracks')
           .upsert(rows, { onConflict: 'album_id,track_id', ignoreDuplicates: true });
+        if (upsertErr) throw new Error(upsertErr.message);
       }
     }
 
@@ -593,13 +702,14 @@ class SupabaseStore implements DatabaseStore {
   }
 
   async deleteAlbum(albumId: string, userId: string): Promise<boolean> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('albums')
       .delete()
       .eq('id', albumId)
       .eq('user_id', userId)
       .select('id');
 
+    if (error) throw new Error(error.message);
     return Boolean(data && data.length > 0);
   }
 
@@ -608,33 +718,36 @@ class SupabaseStore implements DatabaseStore {
     userId: string;
     trackId: string;
   }): Promise<{ status: 'ok'; album: ClientAlbumDto } | { status: 'not_found' | 'conflict' }> {
-    const { data: album } = await this.client
+    const { data: album, error: albumErr } = await this.client
       .from('albums')
       .select('id')
       .eq('id', input.albumId)
       .eq('user_id', input.userId)
       .maybeSingle();
 
+    if (albumErr) throw new Error(albumErr.message);
     if (!album) return { status: 'not_found' };
 
-    const { data: sharedTrack } = await this.client
+    const { data: sharedTrack, error: trackErr } = await this.client
       .from('tracks')
       .select('id, title, artist, duration, format')
       .eq('id', input.trackId)
       .maybeSingle();
 
+    if (trackErr) throw new Error(trackErr.message);
     if (!sharedTrack) return { status: 'not_found' };
 
-    const { data: existing } = await this.client
+    const { data: existing, error: existingErr } = await this.client
       .from('album_tracks')
       .select('id')
       .eq('album_id', input.albumId)
       .eq('track_id', input.trackId)
       .maybeSingle();
 
+    if (existingErr) throw new Error(existingErr.message);
     if (existing) return { status: 'conflict' };
 
-    const { data: maxPosRow } = await this.client
+    const { data: maxPosRow, error: maxPosErr } = await this.client
       .from('album_tracks')
       .select('position')
       .eq('album_id', input.albumId)
@@ -642,9 +755,10 @@ class SupabaseStore implements DatabaseStore {
       .limit(1)
       .maybeSingle();
 
+    if (maxPosErr) throw new Error(maxPosErr.message);
     const nextPos = maxPosRow && typeof maxPosRow.position === 'number' ? maxPosRow.position + 1 : 0;
 
-    await this.client.from('album_tracks').insert({
+    const { error: insertErr } = await this.client.from('album_tracks').insert({
       id: crypto.randomUUID(),
       album_id: input.albumId,
       user_id: input.userId,
@@ -656,6 +770,7 @@ class SupabaseStore implements DatabaseStore {
       position: nextPos,
       added_at: Date.now(),
     });
+    if (insertErr) throw new Error(insertErr.message);
 
     const albums = await this.listAlbums(input.userId);
     const updated = albums.find((a) => a.id === input.albumId);
@@ -668,7 +783,7 @@ class SupabaseStore implements DatabaseStore {
     trackId: string,
     userId: string
   ): Promise<ClientAlbumDto | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('album_tracks')
       .delete()
       .eq('album_id', albumId)
@@ -676,6 +791,7 @@ class SupabaseStore implements DatabaseStore {
       .eq('user_id', userId)
       .select('id');
 
+    if (error) throw new Error(error.message);
     if (!data || data.length === 0) return null;
 
     const albums = await this.listAlbums(userId);
@@ -688,25 +804,10 @@ let cachedStore: DatabaseStore | null = null;
 export async function getStore(): Promise<DatabaseStore> {
   if (cachedStore) return cachedStore;
 
-  const supabaseUrl = process.env.SUPABASE_URL?.trim();
-  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-
-  if (supabaseUrl && supabaseServiceKey) {
-    try {
-      const parsed = new URL(supabaseUrl);
-      if (parsed.protocol === 'https:') {
-        cachedStore = new SupabaseStore(supabaseUrl, supabaseServiceKey);
-        return cachedStore;
-      }
-    } catch {
-      // Invalid URL format
-    }
-  }
-
-  if (process.env.VERCEL === '1') {
-    throw new Error(
-      'Chưa cấu hình SUPABASE_URL và SUPABASE_SERVICE_ROLE_KEY trong Environment Variables của Vercel.'
-    );
+  const supabaseConfig = resolveSupabaseConfig();
+  if (supabaseConfig) {
+    cachedStore = new SupabaseStore(supabaseConfig.url, supabaseConfig.serviceKey);
+    return cachedStore;
   }
 
   const { SqliteStore } = await import('./sqliteStore.ts');

@@ -220,9 +220,10 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
+    const durationMs = toast.tone === 'error' ? 9000 : 5000;
     const timer = window.setTimeout(() => {
       setToast(null);
-    }, 5000);
+    }, durationMs);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -281,8 +282,11 @@ export default function App() {
                 : null
             );
             loadedOnline = true;
-          } catch {
+          } catch (err) {
             loadedOnline = false;
+            if (active && err instanceof Error && !(err instanceof TypeError)) {
+              showToast(err.message, 'error');
+            }
           }
         }
 

@@ -204,15 +204,92 @@ async function requireAuth(
     next();
   } catch (err) {
     res.status(503).json({
-      error: err instanceof Error ? err.message : 'Không thể kết nối cơ sở dữ liệu.',
+      error: formatDatabaseError(err, 'Không thể kết nối cơ sở dữ liệu.'),
     });
   }
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const cause = err.cause as { code?: unknown } | undefined;
+  if (cause && typeof cause.code === 'string') return cause.code;
+  if (err.name === 'TimeoutError') return 'TIMEOUT';
+  if (/Request was cancelled/i.test(err.message)) return 'NETWORK_ABORTED';
+  return undefined;
+}
+
+function formatDatabaseError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : '';
+  const cause = err instanceof Error ? (err.cause as { code?: unknown; message?: unknown } | undefined) : undefined;
+  const causeText = cause
+    ? `${typeof cause.code === 'string' ? cause.code : ''} ${typeof cause.message === 'string' ? cause.message : ''}`
+    : '';
+  const combined = `${raw} ${causeText}`.trim();
+
+  if (!combined) return fallback;
+
+  if (
+    raw.includes('SUPABASE_') ||
+    raw.includes('PostgreSQL') ||
+    raw.includes('Publishable') ||
+    raw.includes('Project URL') ||
+    raw.includes('Vercel') ||
+    raw.includes('Dashboard') ||
+    raw.includes('quản trị')
+  ) {
+    return raw;
+  }
+
+  if (
+    /PGRST205|Could not find the table|schema cache|relation ["']?[a-z0-9_.]+["']? does not exist/i.test(
+      combined
+    )
+  ) {
+    return 'Chưa tạo bảng dữ liệu trên Supabase. Hãy mở Supabase SQL Editor và chạy toàn bộ tệp supabase/schema.sql.';
+  }
+
+  if (
+    /Invalid API key|invalid signature|JWT|Unauthorized|row-level security|permission denied/i.test(
+      combined
+    )
+  ) {
+    return 'Khóa SUPABASE_SERVICE_ROLE_KEY không hợp lệ hoặc không đúng dự án Supabase.';
+  }
+
+  if (
+    /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_ABORTED|Request was cancelled|TimeoutError|timed out|aborted due to timeout|Proxy response|network/i.test(
+      combined
+    )
+  ) {
+    return 'Không kết nối được tới máy chủ Supabase. Hãy kiểm tra lại SUPABASE_URL hoặc xem dự án Supabase có đang bị tạm dừng (Paused) không.';
+  }
+
+  return fallback;
 }
 
 export function createExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
+
+  // Diagnostics: Safe database & storage health check (never exposes secrets)
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    try {
+      const store = await getStore();
+      const health = await store.checkHealth();
+      res.status(health.ok ? 200 : 503).json(health);
+    } catch (err) {
+      const message = formatDatabaseError(err, 'Không thể kết nối tới Supabase.');
+      res.status(503).json({
+        driver: 'supabase',
+        ok: false,
+        tablesReady: false,
+        bucketReady: false,
+        diagnosticCode: extractErrorCode(err),
+        message,
+      });
+    }
+  });
 
   // Auth: Register
   app.post('/api/auth/register', async (req: Request, res: Response) => {
@@ -264,10 +341,7 @@ export function createExpressApp(): express.Express {
       res.status(201).json({ token, user });
     } catch (err) {
       res.status(500).json({
-        error:
-          err instanceof Error && err.message.includes('SUPABASE_')
-            ? err.message
-            : 'Không thể tạo tài khoản lúc này. Vui lòng thử lại.',
+        error: formatDatabaseError(err, 'Không thể tạo tài khoản lúc này. Vui lòng thử lại.'),
       });
     }
   });
@@ -297,10 +371,7 @@ export function createExpressApp(): express.Express {
       res.json({ token, user });
     } catch (err) {
       res.status(500).json({
-        error:
-          err instanceof Error && err.message.includes('SUPABASE_')
-            ? err.message
-            : 'Không thể đăng nhập lúc này. Vui lòng thử lại.',
+        error: formatDatabaseError(err, 'Không thể đăng nhập lúc này. Vui lòng thử lại.'),
       });
     }
   });
@@ -354,8 +425,10 @@ export function createExpressApp(): express.Express {
       const store = await getStore();
       const tracks = await store.listTracks(req.user?.id ?? null);
       res.json({ tracks });
-    } catch {
-      res.status(500).json({ error: 'Không thể tải kho nhạc chung.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể tải kho nhạc chung.'),
+      });
     }
   });
 
@@ -394,8 +467,10 @@ export function createExpressApp(): express.Express {
         }
 
         res.json({ mode: 'direct', uploads: targets });
-      } catch {
-        res.status(500).json({ error: 'Không thể khởi tạo phiên tải lên.' });
+      } catch (err) {
+        res.status(500).json({
+          error: formatDatabaseError(err, 'Không thể khởi tạo phiên tải lên.'),
+        });
       }
     }
   );
@@ -505,8 +580,10 @@ export function createExpressApp(): express.Express {
 
         const insertedTracks = await store.insertTracks(items, userId);
         res.status(201).json({ tracks: insertedTracks });
-      } catch {
-        res.status(500).json({ error: 'Không thể lưu thông tin bài hát.' });
+      } catch (err) {
+        res.status(500).json({
+          error: formatDatabaseError(err, 'Không thể lưu thông tin bài hát.'),
+        });
       }
     }
   );
@@ -613,7 +690,7 @@ export function createExpressApp(): express.Express {
 
         const insertedTracks = await store.insertTracks(items, userId);
         res.status(201).json({ tracks: insertedTracks });
-      } catch {
+      } catch (err) {
         for (const file of uploadedFiles) {
           if (fs.existsSync(file.path)) {
             try {
@@ -623,7 +700,9 @@ export function createExpressApp(): express.Express {
             }
           }
         }
-        res.status(500).json({ error: 'Không thể lưu bài hát vào kho nhạc chung.' });
+        res.status(500).json({
+          error: formatDatabaseError(err, 'Không thể lưu bài hát vào kho nhạc chung.'),
+        });
       }
     }
   );
@@ -693,8 +772,10 @@ export function createExpressApp(): express.Express {
         });
         fs.createReadStream(filePath).pipe(res);
       }
-    } catch {
-      res.status(500).json({ error: 'Không thể phát tệp âm thanh.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể phát tệp âm thanh.'),
+      });
     }
   });
 
@@ -713,8 +794,10 @@ export function createExpressApp(): express.Express {
         return;
       }
       res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Không thể xóa bài hát.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể xóa bài hát.'),
+      });
     }
   });
 
@@ -724,8 +807,10 @@ export function createExpressApp(): express.Express {
       const store = await getStore();
       const albums = await store.listAlbums(req.user!.id);
       res.json({ albums });
-    } catch {
-      res.status(500).json({ error: 'Không thể tải danh sách album.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể tải danh sách album.'),
+      });
     }
   });
 
@@ -776,8 +861,10 @@ export function createExpressApp(): express.Express {
       });
 
       res.status(201).json({ album: created });
-    } catch {
-      res.status(500).json({ error: 'Không thể tạo album mới.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể tạo album mới.'),
+      });
     }
   });
 
@@ -791,8 +878,10 @@ export function createExpressApp(): express.Express {
         return;
       }
       res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Không thể xóa album.' });
+    } catch (err) {
+      res.status(500).json({
+        error: formatDatabaseError(err, 'Không thể xóa album.'),
+      });
     }
   });
 
@@ -825,8 +914,10 @@ export function createExpressApp(): express.Express {
           return;
         }
         res.status(404).json({ error: 'Không tìm thấy album hoặc bài hát.' });
-      } catch {
-        res.status(500).json({ error: 'Không thể thêm bài hát vào album.' });
+      } catch (err) {
+        res.status(500).json({
+          error: formatDatabaseError(err, 'Không thể thêm bài hát vào album.'),
+        });
       }
     }
   );
@@ -845,8 +936,10 @@ export function createExpressApp(): express.Express {
           return;
         }
         res.json({ album: updated });
-      } catch {
-        res.status(500).json({ error: 'Không thể gỡ bài hát khỏi album.' });
+      } catch (err) {
+        res.status(500).json({
+          error: formatDatabaseError(err, 'Không thể gỡ bài hát khỏi album.'),
+        });
       }
     }
   );

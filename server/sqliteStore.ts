@@ -7,6 +7,7 @@ import type {
   ClientAlbumDto,
   ClientTrackDto,
   DatabaseStore,
+  HealthCheckResult,
   SafeUser,
   StoredTrackInput,
 } from './store.ts';
@@ -242,6 +243,17 @@ function deleteUploadFileSafely(fileName: string): void {
 
 export class SqliteStore implements DatabaseStore {
   readonly driver = 'sqlite' as const;
+
+  async checkHealth(): Promise<HealthCheckResult> {
+    ensureSqlite();
+    return {
+      driver: 'sqlite',
+      ok: true,
+      tablesReady: true,
+      bucketReady: true,
+      message: 'Đang dùng cơ sở dữ liệu cục bộ SQLite (chưa cấu hình Supabase).',
+    };
+  }
 
   async findUserByEmail(email: string): Promise<UserRow | null> {
     const { db } = ensureSqlite();

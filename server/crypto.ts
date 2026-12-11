@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
+import { getSupabaseSecretKey } from './supabaseConfig.ts';
 
 const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getUploadSigningSecret(): string {
   return (
     process.env.UPLOAD_SIGNING_SECRET?.trim() ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    getSupabaseSecretKey() ||
     EPHEMERAL_SIGNING_SECRET
   );
 }
